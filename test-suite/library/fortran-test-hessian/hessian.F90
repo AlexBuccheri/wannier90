@@ -1,6 +1,7 @@
 program hessian_test
   !! Checks of the derivatives of the spread functional exposed by the library:
-  !! w90_spread_value, w90_spread_gradient, w90_spread_hessian_apply and w90_spread_hessian_solve.
+  !! w90_spread_value, w90_spread_gradient, w90_spread_hessian_apply, w90_spread_hessian_solve,
+  !! w90_spread_gradient_rate and w90_gauge_velocity.
   !!
   !! Usage: hessian <seedname> [displacement], with <seedname>.win, .mmn and .amn in the working
   !! directory. The checks are made at the gauge given by the projections, or, if a displacement t
@@ -24,6 +25,12 @@ program hessian_test
   !! 11. k-distributed and global array layouts agree for the solve
   !! 12. reaching max_iter is reported in info and is not an error; tol <= 0 is an error
   !! 13. far from the minimum the solve reports that the Hessian is not positive (info = 2)
+  !! 14. with overlaps that do not change, the gauge velocity for eta = 1 is the Newton step
+  !! 15. central difference of S with respect to the overlaps, at fixed gauge = w90_spread_gradient_rate
+  !! 16. overlaps changing as under a gauge step R: w90_spread_gradient_rate gives K[R] - [R,S]/2
+  !! 17. at the minimum, for the same change of the overlaps, the gauge velocity is -R
+  !! 18. k-distributed and global layouts agree for both; a wrongly shaped array is an error
+  !! 19. a time step along the gauge velocity leaves the gradient at zero to first order
 
 #ifdef W90_MPI
   use mpi
@@ -39,6 +46,10 @@ program hessian_test
 
   ! finite-difference steps: first derivatives and the second derivative
   real(kind=dp), parameter :: eps1 = 1.0e-4_dp, eps2 = 1.0e-3_dp
+  ! finite-difference step for a change of the overlaps
+  real(kind=dp), parameter :: eps3 = 1.0e-4_dp
+  ! time step for following overlaps that change in time
+  real(kind=dp), parameter :: dt = 1.0e-3_dp
   ! the finite differences are meaningless if a phase Im ln M_nn crosses the branch cut
   real(kind=dp), parameter :: branch_margin = 0.2_dp
   ! Newton iteration: gradient to reach, iterations allowed
@@ -57,6 +68,7 @@ program hessian_test
   complex(kind=dp), allocatable :: ka1(:, :, :), ka2(:, :, :), kath(:, :, :), ref(:, :, :)
   complex(kind=dp), allocatable :: x_loc(:, :, :), y_loc(:, :, :), z_loc(:, :, :), bad(:, :, :)
   complex(kind=dp), allocatable :: x1(:, :, :), x2(:, :, :), rhs3(:, :, :)
+  complex(kind=dp), allocatable :: d0(:, :, :, :), dgen(:, :, :, :), bad4(:, :, :, :), rate(:, :, :)
   real(kind=dp), allocatable :: theta(:)
   integer, allocatable :: dist_k(:), global_k(:)
   real(kind=dp) :: om_i, om_d, om_od, om0, omp, omm, lhs, rhs, err, displacement
@@ -123,6 +135,7 @@ program hessian_test
   allocate (ka1(nw, nw, nk), ka2(nw, nw, nk), kath(nw, nw, nk), ref(nw, nw, nk))
   allocate (x_loc(nw, nw, nkl), y_loc(nw, nw, nkl), z_loc(nw, nw, nkl), bad(nw, nw, nk + 1))
   allocate (x1(nw, nw, nk), x2(nw, nw, nk), rhs3(nw, nw, nk))
+  allocate (d0(nb, nb, nn, nkl), dgen(nb, nb, nn, nkl), bad4(nb, nb, nn, nkl + 1), rate(nw, nw, nk))
   call w90_set_m_local(w90, m)
   call w90_set_u_matrix(w90, u)
   call w90_set_u_opt(w90, uopt)
@@ -203,6 +216,42 @@ program hessian_test
   call w90_spread_gradient(w90, bad, stdout, stdout, ierr, global=.true.)
   call report('7 wrong shape gives an error', real(min(abs(ierr), 1), dp), 1.0_dp, 0.5_dp, absolute=.true.)
 
+  ! 14. overlaps that do not change: no explicit change of the gradient, and the gauge velocity
+  !     with eta = 1 is the Newton step
+  d0 = 0.0_dp
+  call w90_spread_gradient_rate(w90, d0, rate, stdout, stderr, ierr, global=.true.); call check(ierr, 'rate, zero')
+  call report('14 rate: zero for constant overlaps', sqrt(inner(rate, rate)), 0.0_dp, 0.0_dp, absolute=.true.)
+  call w90_gauge_velocity(w90, d0, 1.0_dp, x1, 1.0e-8_dp, 200, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call check(ierr, 'velocity, zero')
+  rhs3 = -s0
+  call w90_spread_hessian_solve(w90, rhs3, x2, 1.0e-8_dp, 200, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call check(ierr, 'solve, reference gauge')
+  call report('14 velocity: converged', real(info, dp), 0.0_dp, 0.5_dp, absolute=.true.)
+  call report_array('14 velocity: eta = 1 gives the Newton step', x1, x2, 1.0e-12_dp)
+
+  ! 16. overlaps changing as they would under a gauge step A1: the explicit rate of change of the
+  !     gradient is its change under that step, K[A1] - [A1,S]/2
+  call rotation_rate(a1, d0)
+  call w90_spread_gradient_rate(w90, d0, rate, stdout, stderr, ierr, global=.true.); call check(ierr, 'rate, rotation')
+  do ik = 1, nk
+    ref(:, :, ik) = ka1(:, :, ik) - 0.5_dp*(matmul(a1(:, :, ik), s0(:, :, ik)) - matmul(s0(:, :, ik), a1(:, :, ik)))
+  end do
+  call report_array('16 rate: gauge-like change = K[A] - [A,S]/2', rate, ref, 1.0e-12_dp)
+
+  ! 18. k-distributed layout, and a wrongly shaped rate of change of the overlaps
+  call w90_spread_gradient_rate(w90, d0, x_loc, stdout, stderr, ierr); call check(ierr, 'rate, local layout')
+  err = 0.0_dp
+  do ikl = 1, nkl
+    err = max(err, maxval(abs(x_loc(:, :, ikl) - rate(:, :, global_k(ikl)))))
+  end do
+  call report('18 rate: local and global layouts agree', err, 0.0_dp, 1.0e-12_dp, absolute=.true.)
+  call w90_spread_gradient_rate(w90, bad4, rate, stdout, stdout, ierr, global=.true.)
+  call report('18 rate: wrong shape gives an error', real(min(abs(ierr), 1), dp), 1.0_dp, 0.5_dp, absolute=.true.)
+
+  ! 15, first half: the rate for a general change of the overlaps, at the reference gauge
+  call make_dm0(dgen)
+  call w90_spread_gradient_rate(w90, dgen, rate, stdout, stderr, ierr, global=.true.); call check(ierr, 'rate, general')
+
   ! 1 and 2. first derivatives by central differences along A1
   call set_gauge(eps1, a1)
   call w90_spread_value(w90, om_i, om_d, om_od, omp, stdout, stderr, ierr); call check(ierr, 'w90_spread_value +')
@@ -220,6 +269,14 @@ program hessian_test
   end do
   sp = (sp - sm)/(2.0_dp*eps1)
   call report_array('2 dS/deps = K[A] - [A,S]/2', sp, ref, 1.0e-6_dp)
+
+  ! 15, second half: central difference of S for overlaps M0 +- eps D, at the reference gauge
+  call set_gauge(0.0_dp, a1, shift=eps3*dgen)
+  call w90_spread_gradient(w90, sp, stdout, stderr, ierr, global=.true.); call check(ierr, 'w90_spread_gradient, M+')
+  call set_gauge(0.0_dp, a1, shift=-eps3*dgen)
+  call w90_spread_gradient(w90, sm, stdout, stderr, ierr, global=.true.); call check(ierr, 'w90_spread_gradient, M-')
+  sp = (sp - sm)/(2.0_dp*eps3)
+  call report_array('15 rate: dS/dt at fixed gauge', sp, rate, 1.0e-6_dp)
 
   ! 4. curvature by a second difference along A1
   call set_gauge(eps2, a1)
@@ -284,6 +341,41 @@ program hessian_test
   ! and a meaningless tolerance is
   call w90_spread_hessian_solve(w90, ka1, x2, 0.0_dp, 10, niter, resid, info, stdout, stdout, ierr, global=.true.)
   call report('12 solve: tol = 0 gives an error', real(min(abs(ierr), 1), dp), 1.0_dp, 0.5_dp, absolute=.true.)
+
+  ! 17. at the minimum, overlaps changing as under a gauge step A1 are followed by the velocity -A1
+  call rotation_rate(a1, d0)
+  call w90_gauge_velocity(w90, d0, 0.0_dp, x1, 1.0e-10_dp, 500, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call check(ierr, 'velocity, minimum')
+  call report('17 velocity: converged', real(info, dp), 0.0_dp, 0.5_dp, absolute=.true.)
+  rhs3 = -a1
+  call report_array('17 velocity: follows a rotation of the states', x1, rhs3, 1.0e-7_dp)
+
+  ! 18. k-distributed layout
+  call w90_gauge_velocity(w90, d0, 0.0_dp, x_loc, 1.0e-10_dp, 500, niter, resid, info, stdout, stderr, ierr)
+  call check(ierr, 'velocity, local layout')
+  err = 0.0_dp
+  do ikl = 1, nkl
+    err = max(err, maxval(abs(x_loc(:, :, ikl) - x1(:, :, global_k(ikl)))))
+  end do
+  call report('18 velocity: local and global layouts agree', err, 0.0_dp, 1.0e-12_dp, absolute=.true.)
+
+  ! 19. a general change of the overlaps: after a time step dt along the gauge velocity the gauge
+  !     is still maximally localised to first order, i.e. the gradient is O(dt^2) where it would
+  !     have been dt |dS/dt| had the gauge not moved
+  call w90_spread_gradient_rate(w90, dgen, rate, stdout, stderr, ierr, global=.true.); call check(ierr, 'rate, minimum')
+  call w90_gauge_velocity(w90, dgen, 0.0_dp, x1, 1.0e-10_dp, 500, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call check(ierr, 'velocity, general')
+  call report('19 velocity: converged', real(info, dp), 0.0_dp, 0.5_dp, absolute=.true.)
+  call set_gauge(dt, x1, shift=dt*dgen)
+  call w90_spread_gradient(w90, sp, stdout, stderr, ierr, global=.true.); call check(ierr, 'gradient, after a time step')
+  call set_gauge(0.0_dp, x1, shift=dt*dgen)
+  call w90_spread_gradient(w90, sm, stdout, stderr, ierr, global=.true.); call check(ierr, 'gradient, gauge not moved')
+  if (rank == 0) write (*, '(a,3es11.3)') '  dt |dS/dt|, |S| gauge fixed, |S| gauge moved: ', dt*sqrt(inner(rate, rate)), &
+    sqrt(inner(sm, sm)), sqrt(inner(sp, sp))
+  call report('19 velocity: gauge fixed, |S| = dt |dS/dt|', sqrt(inner(sm, sm)), dt*sqrt(inner(rate, rate)), 1.0e-2_dp)
+  call report('19 velocity: gauge moved, |S| = O(dt^2)', sqrt(inner(sp, sp))/(dt*sqrt(inner(rate, rate))), 0.0_dp, &
+              1.0e-2_dp, absolute=.true.)
+  call set_gauge(0.0_dp, x1)
 
   ! 13. far from the minimum the Hessian is not positive: the solve says so, without an error,
   !     and what it returns is still a descent direction
@@ -398,12 +490,14 @@ contains
     end do
   end subroutine make_step
 
-  subroutine set_gauge(eps, a, any_branch)
+  subroutine set_gauge(eps, a, any_branch, shift)
     !! put the library in the gauge V_k exp(eps a_k): M = V^dagger M0 V
     real(kind=dp), intent(in) :: eps
     complex(kind=dp), intent(in) :: a(:, :, :)
     logical, intent(in), optional :: any_branch
     !! if present the phases of the overlaps are not checked against the branch cut
+    complex(kind=dp), intent(in), optional :: shift(:, :, :, :)
+    !! if present it is added to the overlaps M0 between the Bloch states
     complex(kind=dp) :: e(nw, nw), term(nw, nw)
     integer :: i, k, p
 
@@ -421,9 +515,63 @@ contains
       uopt(:, :, k) = matmul(v(:, :, k), e)
     end do
     m = m0
+    if (present(shift)) m = m0 + shift
     call w90_project_overlap(w90, stdout, stderr, ierr); call check(ierr, 'w90_project_overlap in set_gauge')
     if (.not. present(any_branch)) call check_branch('shifted gauge')
   end subroutine set_gauge
+
+  subroutine rotation_rate(r, d)
+    !! the rate of change of the overlaps between the Bloch states that changes the overlaps in the
+    !! current gauge as the gauge step r would: V_k (-r_k M + M r_{k+b}) V_{k+b}^dagger
+    complex(kind=dp), intent(in) :: r(:, :, :)
+    complex(kind=dp), intent(out) :: d(:, :, :, :)
+    complex(kind=dp) :: x(nw, nw)
+    integer :: k, k2, kl, b
+
+    do kl = 1, nkl
+      k = global_k(kl)
+      do b = 1, nn
+        k2 = w90%kmesh_info%nnlist(k, b)
+        x = -matmul(r(:, :, k), m(:, :, b, kl)) + matmul(m(:, :, b, kl), r(:, :, k2))
+        d(:, :, b, kl) = matmul(u(:, :, k), matmul(x, conjg(transpose(u(:, :, k2)))))
+      end do
+    end do
+  end subroutine rotation_rate
+
+  subroutine make_dm0(d)
+    !! a smooth, compiler-independent rate of change of the overlaps between the Bloch states, with
+    !! the symmetry of the overlaps themselves: D^{k+b,-b} = (D^{k,b})^dagger
+    complex(kind=dp), intent(out) :: d(:, :, :, :)
+    integer :: k, k2, kl, b, b2, bb
+
+    do kl = 1, nkl
+      k = global_k(kl)
+      do b = 1, nn
+        ! the same pair of k-points seen from the other end: k2 = k + b and its neighbour -b
+        k2 = w90%kmesh_info%nnlist(k, b)
+        b2 = 0
+        do bb = 1, nn
+          if (w90%kmesh_info%nnlist(k2, bb) == k .and. &
+              maxval(abs(w90%kmesh_info%bk(:, bb, k2) + w90%kmesh_info%bk(:, b, k))) < 1.0e-6_dp) b2 = bb
+        end do
+        if (b2 == 0) call check(1, 'make_dm0: the reverse of a neighbour was not found')
+        d(:, :, b, kl) = dm0_term(k, b) + conjg(transpose(dm0_term(k2, b2)))
+      end do
+    end do
+  end subroutine make_dm0
+
+  function dm0_term(k, b) result(f)
+    integer, intent(in) :: k, b
+    complex(kind=dp) :: f(nb, nb)
+    integer :: i, j
+
+    do j = 1, nb
+      do i = 1, nb
+        f(i, j) = 0.1_dp*cmplx(sin(0.7_dp*i + 1.9_dp*j + 0.3_dp*k + 1.1_dp*b), &
+                               cos(1.3_dp*i - 0.5_dp*j + 0.9_dp*k + 0.4_dp*b), kind=dp)
+      end do
+    end do
+  end function dm0_term
 
   subroutine check_branch(what)
     !! the phases of the diagonal overlaps must stay away from the branch cut of the logarithm

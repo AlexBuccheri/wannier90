@@ -86,6 +86,7 @@ module w90_library
   private :: prterr
   ! helpers of the w90_spread_* routines
   private :: spread_check_state, spread_local_k, spread_bad_shape, spread_to_local, spread_from_local
+  private :: spread_rate_local
 
   ! datatype encapsulating types used by wannier90
   type lib_common_type
@@ -247,7 +248,9 @@ module w90_library
   !! set (pointer to)  u matrix (nw,nw)
   public :: w90_set_u_opt
   !! set (pointer to) optimised (disentangled) u matrix (nb,nb)
+  public :: w90_gauge_velocity
   public :: w90_spread_gradient
+  public :: w90_spread_gradient_rate
   !! gradient of the spread with respect to the gauge, at the current gauge
   public :: w90_spread_hessian_apply
   public :: w90_spread_hessian_solve
@@ -1140,6 +1143,247 @@ contains
       return
     end if
   end subroutine w90_spread_hessian_solve
+
+  subroutine w90_spread_gradient_rate(common_data, dm0_local, dsdt, istdout, istderr, ierr, global)
+    !! Rate of change of the gradient S of the spread when the overlaps between the Bloch
+    !! states change at the rate dm0_local and the gauge is held fixed.
+    !!
+    !! This is the explicit time derivative of S for Bloch states that evolve in time. The
+    !! gradient at the gauge V(t) then changes at the rate dS/dt = dsdt + K[A] - [A,S]/2, where
+    !! A = V^dagger dV/dt and K is the Hessian (w90_spread_hessian_apply).
+    !!
+    !! m_matrix_local must hold the overlaps in the Wannier gauge and u_matrix the gauge.
+    !! Needs num_bands = num_wann.
+
+    use w90_error_base, only: w90_error_type
+    use w90_wannierise_hessian, only: wann_hess_type
+
+    implicit none
+
+    ! arguments
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    complex(kind=dp), intent(in) :: dm0_local(:, :, :, :)
+    !! rate of change of the overlaps between the Bloch states, d/dt <u_mk|u_nk+b>; same shape
+    !! and k-point distribution as m_matrix_local. As the overlaps themselves, it must obey
+    !! dm0^{k+b,-b} = (dm0^{k,b})^dagger.
+    complex(kind=dp), intent(out) :: dsdt(:, :, :)
+    !! rate of change of S_k; (num_wann, num_wann, number of k-points on this rank), ordered as
+    !! m_matrix_local, or (num_wann, num_wann, num_kpts) if global is true
+    logical, intent(in), optional :: global
+    !! if true dsdt holds all k-points and is valid on every rank on return (default false)
+    type(lib_common_type), intent(inout) :: common_data
+
+    ! local variables
+    type(w90_error_type), allocatable :: error
+    type(wann_hess_type) :: hess
+    complex(kind=dp), allocatable :: dsdt_loc(:, :, :)
+    integer, allocatable :: global_k(:)
+    logical :: lglobal
+
+    ierr = 0
+    lglobal = .false.
+    if (present(global)) lglobal = global
+
+    call spread_rate_local(common_data, 'w90_spread_gradient_rate', dm0_local, dsdt, lglobal, hess, &
+                           dsdt_loc, global_k, error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_from_local(common_data, dsdt_loc, dsdt, global_k, lglobal, error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+  end subroutine w90_spread_gradient_rate
+
+  subroutine w90_gauge_velocity(common_data, dm0_local, eta, adot, tol, max_iter, niter, resid, &
+                                info, istdout, istderr, ierr, global)
+    !! Velocity of the gauge that keeps the Wannier functions maximally localised while the
+    !! Bloch states evolve in time: the anti-Hermitian matrices A_k = V_k^dagger dV_k/dt that
+    !! solve
+    !!
+    !!     K[A] = - dS/dt|_V - eta S
+    !!
+    !! where S is the gradient and K the Hessian of the spread at the current gauge V, and
+    !! dS/dt|_V is the rate of change of S at fixed gauge (w90_spread_gradient_rate).
+    !!
+    !! Along dV/dt = V A the gradient then obeys dS/dt = -eta S - [A,S]/2: a gauge that is
+    !! maximally localised (S = 0) stays so, and with eta > 0 a residual gradient, as left by
+    !! a finite time step, decays at the rate eta instead of building up.
+    !!
+    !! The system is solved by conjugate gradients, as in w90_spread_hessian_solve; tol,
+    !! max_iter, niter, resid and info have the same meaning. The solution has no
+    !! k-independent diagonal phase.
+    !!
+    !! m_matrix_local must hold the overlaps in the Wannier gauge and u_matrix the gauge.
+    !! Needs num_bands = num_wann.
+
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_input
+    use w90_wannierise_hessian, only: wann_hess_type, wann_hess_solve
+
+    implicit none
+
+    ! arguments
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    complex(kind=dp), intent(in) :: dm0_local(:, :, :, :)
+    !! rate of change of the overlaps between the Bloch states, d/dt <u_mk|u_nk+b>; same shape
+    !! and k-point distribution as m_matrix_local. As the overlaps themselves, it must obey
+    !! dm0^{k+b,-b} = (dm0^{k,b})^dagger.
+    real(kind=dp), intent(in) :: eta
+    !! rate at which a residual gradient is damped, in the inverse of the unit of time of dm0_local
+    complex(kind=dp), intent(out) :: adot(:, :, :)
+    !! the gauge velocity A_k; (num_wann, num_wann, number of k-points on this rank), ordered as
+    !! m_matrix_local, or (num_wann, num_wann, num_kpts) if global is true
+    real(kind=dp), intent(in) :: tol
+    !! the iteration stops when the norm of the residual is tol times that of the right-hand side
+    integer, intent(in) :: max_iter
+    !! maximum number of iterations (Hessian-vector products)
+    integer, intent(out) :: niter
+    !! number of iterations made
+    real(kind=dp), intent(out) :: resid
+    !! norm of the final residual, relative to that of the right-hand side
+    integer, intent(out) :: info
+    !! 0: converged, 1: max_iter reached, 2: stopped at a direction of non-positive curvature
+    logical, intent(in), optional :: global
+    !! if true adot holds all k-points and is valid on every rank on return (default false)
+    type(lib_common_type), intent(inout) :: common_data
+
+    ! local variables
+    type(w90_error_type), allocatable :: error
+    type(wann_hess_type) :: hess
+    complex(kind=dp), allocatable :: rhs_loc(:, :, :), adot_loc(:, :, :)
+    integer, allocatable :: global_k(:)
+    logical :: lglobal
+
+    ierr = 0
+    niter = 0
+    resid = 0.0_dp
+    info = 0
+    lglobal = .false.
+    if (present(global)) lglobal = global
+
+    if (tol <= 0.0_dp .or. max_iter < 1) then
+      call set_error_input(error, 'Error: w90_gauge_velocity() needs tol > 0 and max_iter > 0', common_data%comm)
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    ! dS/dt at fixed gauge
+    call spread_rate_local(common_data, 'w90_gauge_velocity', dm0_local, adot, lglobal, hess, rhs_loc, &
+                           global_k, error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    rhs_loc = -rhs_loc - eta*hess%s
+    allocate (adot_loc, mold=rhs_loc)
+
+    call wann_hess_solve(hess, common_data%m_matrix_local, common_data%kmesh_info, rhs_loc, adot_loc, &
+                         tol, max_iter, niter, resid, info, error, common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_from_local(common_data, adot_loc, adot, global_k, lglobal, error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+  end subroutine w90_gauge_velocity
+
+  subroutine spread_rate_local(common_data, caller, dm0_local, array, lglobal, hess, dsdt_loc, global_k, error)
+    !! Work shared by w90_spread_gradient_rate and w90_gauge_velocity: checks, the linearisation
+    !! hess of the spread at the current gauge, and the rate of change dsdt_loc of the gradient
+    !! at fixed gauge, in the k-distributed layout.
+    !!
+    !! The rate of change of the overlaps is first taken to the Wannier gauge,
+    !! dM^{k,b}/dt = V_k^dagger dM0^{k,b}/dt V_{k+b}.
+
+    use w90_comms, only: comms_sync_error
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_input, set_error_alloc, set_error_fatal
+    use w90_utility, only: utility_zgemm
+    use w90_wannierise_hessian, only: wann_hess_type, wann_hess_setup, wann_hess_rate
+
+    implicit none
+
+    ! arguments
+    type(lib_common_type), intent(in) :: common_data
+    character(len=*), intent(in) :: caller
+    complex(kind=dp), intent(in) :: dm0_local(:, :, :, :)
+    complex(kind=dp), intent(in) :: array(:, :, :)
+    !! the caller's gauge-matrix argument, for its shape only
+    logical, intent(in) :: lglobal
+    type(wann_hess_type), intent(out) :: hess
+    complex(kind=dp), allocatable, intent(out) :: dsdt_loc(:, :, :)
+    integer, allocatable, intent(out) :: global_k(:)
+    type(w90_error_type), allocatable, intent(out) :: error
+
+    ! local variables
+    complex(kind=dp), allocatable :: dm_loc(:, :, :, :), ctmp(:, :), cv(:, :), cd(:, :)
+    integer :: num_wann, nntot, nkl, nk3, istat, ikl, ik, nn
+    logical :: lbad
+
+    call spread_check_state(common_data, caller, error)
+    if (allocated(error)) return
+
+    if (.not. associated(common_data%u_matrix)) then
+      call set_error_fatal(error, 'Error: u_matrix not set for call to '//caller//'()', common_data%comm)
+      return
+    else if (common_data%have_disentangled .or. common_data%num_bands /= common_data%num_wann) then
+      call set_error_input(error, 'Error: '//caller//'() needs num_bands = num_wann', common_data%comm)
+      return
+    end if
+
+    num_wann = common_data%num_wann
+    nntot = common_data%kmesh_info%nntot
+    call spread_local_k(common_data, global_k)
+    nkl = size(global_k)
+    nk3 = nkl
+    if (lglobal) nk3 = common_data%num_kpts
+
+    allocate (dsdt_loc(num_wann, num_wann, nkl), dm_loc(num_wann, num_wann, nntot, nkl), &
+              ctmp(num_wann, num_wann), cv(num_wann, num_wann), cd(num_wann, num_wann), stat=istat)
+
+    ! the expected shapes depend on the rank, so the error state has to be synchronised
+    lbad = spread_bad_shape(array, num_wann, nk3) .or. any(shape(dm0_local) /= [num_wann, num_wann, nntot, nkl])
+    if (lbad) then
+      call set_error_input(error, 'Error: array argument of '//caller//'() has the wrong shape', common_data%comm)
+    else if (istat /= 0) then
+      call set_error_alloc(error, 'Error allocating workspace in '//caller//'()', common_data%comm)
+    else
+      call comms_sync_error(common_data%comm, error, 0)
+    end if
+    if (allocated(error)) return
+
+    do ikl = 1, nkl
+      ik = global_k(ikl)
+      do nn = 1, nntot
+        ! V_k^dagger dM0 V_{k+b}
+        cd = dm0_local(:, :, nn, ikl)
+        cv = common_data%u_matrix(:, :, common_data%kmesh_info%nnlist(ik, nn))
+        call utility_zgemm(ctmp, cd, 'N', cv, 'N', num_wann)
+        cv = common_data%u_matrix(:, :, ik)
+        call utility_zgemm(cd, cv, 'C', ctmp, 'N', num_wann)
+        dm_loc(:, :, nn, ikl) = cd
+      end do
+    end do
+
+    call wann_hess_setup(hess, common_data%m_matrix_local, common_data%kmesh_info, num_wann, &
+                         common_data%num_kpts, common_data%dist_kpoints, error, common_data%comm)
+    if (allocated(error)) return
+
+    call wann_hess_rate(hess, common_data%m_matrix_local, common_data%kmesh_info, dm_loc, dsdt_loc, error, &
+                        common_data%comm)
+    if (allocated(error)) return
+  end subroutine spread_rate_local
 
   subroutine spread_check_state(common_data, caller, error)
     !! checks shared by the w90_spread_* routines; the outcome is the same on all ranks

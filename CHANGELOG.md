@@ -10,6 +10,8 @@
 
 - Library: `w90_spread_hessian_solve` solves a linear system with the Hessian of the spread at the current gauge, e.g. for the Newton step
 
+- Library: `w90_gauge_velocity` returns the velocity of the gauge that keeps the Wannier functions maximally localised when the Bloch states, and so their overlaps, evolve in time, and `w90_spread_gradient_rate` the rate of change of the gradient of the spread at fixed gauge that it is built from
+
 ## v4.0.4 (24 November 2026)
 
 ### Various improvements and bugfixes

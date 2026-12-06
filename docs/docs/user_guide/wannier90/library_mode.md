@@ -86,7 +86,8 @@ use by standalone executable.
                           w90_set_u_opt, w90_set_m_local, w90_set_u_matrix, &
                           w90_input_reader, w90_transport, w90_is_mpi_build, &
                           w90_spread_value, w90_spread_gradient, &
-                          w90_spread_hessian_apply, w90_spread_hessian_solve
+                          w90_spread_hessian_apply, w90_spread_hessian_solve, &
+                          w90_spread_gradient_rate, w90_gauge_velocity
 ```
 
 The library exposes a number of functions via a Fortran module that should be
@@ -448,6 +449,105 @@ calling code can do the same with the routines of this section:
     type(lib_common_type), intent(inout) :: common_data
     complex(kind=dp), intent(in) :: rhs(:, :, :)
     complex(kind=dp), intent(out) :: x(:, :, :)
+    real(kind=dp), intent(in) :: tol
+    integer, intent(in) :: max_iter
+    integer, intent(out) :: niter
+    real(kind=dp), intent(out) :: resid
+    integer, intent(out) :: info
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    logical, intent(in), optional :: global
+```
+
+### w90_spread_gradient_rate
+
+Return the rate of change of the gradient $S_k$ when the overlaps between the
+Bloch states change in time, at the rate $\dot M_0^{k,b}$, and the gauge is held
+fixed:
+
+$$
+\left.\frac{\partial S_k}{\partial t}\right|_V=\mathrm{skew}\Big(2\sum_b w_b
+\big(\dot M^{k,b}C^{k,b}+M^{k,b}\dot C^{k,b}\big)\Big),
+\qquad \dot M^{k,b}=V_k^\dagger\dot M_0^{k,b}V_{k+b},
+$$
+
+where $\dot C^{k,b}$ is the rate of change of $C^{k,b}$ that follows from
+$\dot M^{k,b}$.  This is for Bloch states that evolve in time, as in a
+real-time propagation.  If the gauge moves as well, $\dot V_k=V_k\dot A_k$, the
+gradient changes at the rate
+
+$$
+\frac{dS}{dt}=\left.\frac{\partial S}{\partial t}\right|_V
++\mathcal K[\dot A]-\tfrac12[\dot A,S].
+$$
+
+`dm0_local` holds $\dot M_0^{k,b}$ and has the shape and the distribution over
+k-points of `m_matrix_local`.  The overlaps obey
+$M_0^{k+b,-b}=(M_0^{k,b})^\dagger$, and so must their rate of change: the
+gradient is evaluated assuming it, and this is not checked.
+
+In addition to the requirements of the other routines of this section,
+`u_matrix` must hold the gauge $V_k$ that `m_matrix_local` is in, as it does
+after [w90_project_overlap](#w90_project_overlap) or
+[w90_wannierise](#w90_wannierise), and `num_bands` must equal `num_wann`.
+
+```fortran title="Fortran"
+  subroutine w90_spread_gradient_rate(common_data, dm0_local, dsdt, istdout, &
+                                      istderr, ierr, global)
+
+    type(lib_common_type), intent(inout) :: common_data
+    complex(kind=dp), intent(in) :: dm0_local(:, :, :, :)
+    complex(kind=dp), intent(out) :: dsdt(:, :, :)
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    logical, intent(in), optional :: global
+```
+
+### w90_gauge_velocity
+
+Return the velocity $\dot A_k=V_k^\dagger\dot V_k$ of the gauge that keeps the
+Wannier functions maximally localised while the Bloch states evolve in time.
+It is the solution of
+
+$$
+\mathcal K[\dot A]=-\left.\frac{\partial S}{\partial t}\right|_V-\eta\,S,
+$$
+
+with the right-hand side built from `dm0_local` as in
+[w90_spread_gradient_rate](#w90_spread_gradient_rate) and the system solved as
+in [w90_spread_hessian_solve](#w90_spread_hessian_solve); `tol`, `max_iter`,
+`niter`, `resid` and `info` have the same meaning as there, and the requirements
+are those of `w90_spread_gradient_rate`.
+
+Along this velocity the gradient obeys $dS/dt=-\eta S-\tfrac12[\dot A,S]$.  A
+gauge that is maximally localised, $S=0$, therefore stays so.  In practice the
+gauge is advanced in finite time steps and a small gradient builds up; with
+$\eta>0$ it decays at the rate $\eta$ instead (its norm, as the commutator does
+not change it).  `eta` is in the inverse of the unit of time of `dm0_local`; a
+value of the order of the inverse of the time step removes the gradient within
+a few steps.
+
+A step of a propagation then reads, for the calling code:
+
+1. store $M_0(t)$ in `m_matrix_local` and the gauge $V(t)$ in `u_matrix_opt`,
+   and call [w90_project_overlap](#w90_project_overlap);
+2. call `w90_gauge_velocity` with $\dot M_0(t)$;
+3. advance the gauge, e.g. $V_k(t+\Delta t)=V_k(t)\,e^{\Delta t\,\dot A_k}$, or
+   with the integrator used for the states.
+
+`info = 2` means that the gauge is not close to a minimum of the spread (the
+Hessian is not positive there), which the velocity cannot repair: minimise the
+spread with [w90_wannierise](#w90_wannierise) first.
+
+```fortran title="Fortran"
+  subroutine w90_gauge_velocity(common_data, dm0_local, eta, adot, tol, &
+                                max_iter, niter, resid, info, istdout, &
+                                istderr, ierr, global)
+
+    type(lib_common_type), intent(inout) :: common_data
+    complex(kind=dp), intent(in) :: dm0_local(:, :, :, :)
+    real(kind=dp), intent(in) :: eta
+    complex(kind=dp), intent(out) :: adot(:, :, :)
     real(kind=dp), intent(in) :: tol
     integer, intent(in) :: max_iter
     integer, intent(out) :: niter

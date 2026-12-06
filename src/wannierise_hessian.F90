@@ -73,6 +73,7 @@ module w90_wannierise_hessian
   public :: wann_hess_inner
   public :: wann_hess_project_phase
   public :: wann_hess_solve
+  public :: wann_hess_rate
 
   type wann_hess_type
     !! Linearisation of the spread functional at the current overlaps
@@ -408,6 +409,67 @@ contains
     end if
 
   end subroutine wann_hess_solve
+
+  !================================================!
+  subroutine wann_hess_rate(hess, m_matrix_loc, kmesh_info, dm_loc, ds_loc, error, comm)
+    !================================================!
+    !
+    !! Rate of change of the gradient S when the overlaps change at the rate
+    !! dm_loc while the gauge is held fixed:
+    !! dS_k/dt = skew( 2 sum_b w_b ( dM^{k,b}/dt C^{k,b} + M^{k,b} dC^{k,b}/dt ) ).
+    !!
+    !! dm_loc is given in the same (Wannier) gauge as m_matrix_loc, and must
+    !! obey the same relation between neighbours as the overlaps do,
+    !! dM^{k+b,-b}/dt = (dM^{k,b}/dt)^dagger.
+    !!
+    !! For the change of the overlaps due to a gauge step A,
+    !! dM^{k,b} = -A_k M^{k,b} + M^{k,b} A_{k+b}, the result is K[A] - [A,S]/2.
+    !
+    !================================================!
+
+    implicit none
+
+    ! arguments
+    type(wann_hess_type), intent(in) :: hess
+    type(kmesh_info_type), intent(in) :: kmesh_info
+    type(w90_comm_type), intent(in) :: comm
+    type(w90_error_type), allocatable, intent(out) :: error
+
+    complex(kind=dp), intent(in) :: m_matrix_loc(:, :, :, :)
+    !! the overlaps hess was set up with
+    complex(kind=dp), intent(in) :: dm_loc(:, :, :, :)
+    !! rate of change of the overlaps, (>=num_wann, >=num_wann, nntot, nkrank)
+    complex(kind=dp), intent(out) :: ds_loc(:, :, :)
+    !! rate of change of the gradient, (num_wann, num_wann, nkrank)
+
+    ! local variables
+    complex(kind=dp), allocatable :: dmd(:, :, :)
+    integer :: ierr, n, nn, nkp_loc
+
+    allocate (dmd(hess%num_wann, kmesh_info%nntot, hess%nkrank), stat=ierr)
+    if (ierr /= 0) then
+      call set_error_alloc(error, 'Error allocating workspace in wann_hess_rate', comm)
+      return
+    end if
+
+    do nkp_loc = 1, hess%nkrank
+      do nn = 1, kmesh_info%nntot
+        do n = 1, hess%num_wann
+          dmd(n, nn, nkp_loc) = dm_loc(n, n, nn, nkp_loc)
+        end do
+      end do
+    end do
+
+    call hess_response(hess, m_matrix_loc, kmesh_info, dmd, ds_loc, error, comm, x_loc=dm_loc)
+    if (allocated(error)) return
+
+    deallocate (dmd, stat=ierr)
+    if (ierr /= 0) then
+      call set_error_alloc(error, 'Error deallocating workspace in wann_hess_rate', comm)
+      return
+    end if
+
+  end subroutine wann_hess_rate
 
   !================================================!
   subroutine hess_response(hess, m_matrix_loc, kmesh_info, dmd, ds_loc, error, comm, a_glob, x_loc)
