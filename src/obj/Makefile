@@ -13,7 +13,7 @@ VPATH=..
 OBJS  = constants.o io.o utility.o types.o hamiltonian.o overlap.o kmesh.o disentangle.o \
 		ws_distance.o wannierise.o plot.o transport.o sitesym.o comms.o wannier90_types.o \
 		wannier90_readwrite.o readwrite.o error.o error_base.o library_interface.o \
-		library_extra.o
+		library_extra.o wannierise_hessian.o
 ifdef WANNIER90_WITH_C
 OBJS  += c_interface.o wannier90.o
 endif
@@ -79,7 +79,7 @@ clean:
 
 library_interface.o : library_interface.F90 \
 	comms.o constants.o error_base.o io.o kmesh.o overlap.o plot.o transport.o \
-	types.o wannier90_readwrite.o wannier90_types.o wannierise.o
+	types.o wannier90_readwrite.o wannier90_types.o wannierise.o wannierise_hessian.o
 	 $(COMPILER) $(POSTOPTS) $(FCOPTS) -c $<
 
 library_extra.o : library_extra.F90 io.o library_interface.o
@@ -130,6 +130,9 @@ error.o: error.F90 error_base.o comms.o
 	 $(COMPILER) $(POSTOPTS) $(FCOPTS) -c $<
 
 disentangle.o: disentangle.F90 constants.o io.o types.o sitesym.o comms.o wannier90_types.o
+	 $(COMPILER) $(POSTOPTS) $(FCOPTS) -c $<
+
+wannierise_hessian.o: wannierise_hessian.F90 constants.o utility.o types.o comms.o error.o
 	 $(COMPILER) $(POSTOPTS) $(FCOPTS) -c $<
 
 wannierise.o: wannierise.F90 hamiltonian.o constants.o io.o utility.o types.o sitesym.o comms.o wannier90_types.o wannier90_readwrite.o error.o

@@ -46,6 +46,7 @@ target_sources(Wannier90_lib PRIVATE
 		wannier90_readwrite.F90
 		wannier90_types.F90
 		wannierise.F90
+		wannierise_hessian.F90
 		ws_distance.F90
 		)
 if (WANNIER90_WITH_C)
@@ -98,6 +99,7 @@ set(_wannier90_library_modules
 		w90_utility
 		w90_wannier90_readwrite
 		w90_wannier90_types
+		w90_wannierise_hessian
 		w90_wannierise_mod
 		w90_ws_distance
 )

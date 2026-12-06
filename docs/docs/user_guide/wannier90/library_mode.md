@@ -84,7 +84,9 @@ use by standalone executable.
                           w90_get_gkpb, w90_get_proj, w90_get_centres, &
                           w90_get_spreads, w90_plot, w90_set_eigval, &
                           w90_set_u_opt, w90_set_m_local, w90_set_u_matrix, &
-                          w90_input_reader, w90_transport, w90_is_mpi_build
+                          w90_input_reader, w90_transport, w90_is_mpi_build, &
+                          w90_spread_value, w90_spread_gradient, &
+                          w90_spread_hessian_apply
 ```
 
 The library exposes a number of functions via a Fortran module that should be
@@ -121,7 +123,9 @@ parse the .win projector string into a site,l,m,zaxis configuration)
     in order to test convergence)
 16. obtain centres and spreads with [w90_get_centres](#w90_get_centres) and
     [w90_get_spreads](#w90_get_spreads)
-17. to deallocate (free) memory used by the library (allowing its reuse),
+17. (optionally) evaluate the spread and its derivatives with respect to the
+    gauge, see [derivatives of the spread](#derivatives-of-the-spread)
+18. to deallocate (free) memory used by the library (allowing its reuse),
     call [w90_free](#w90_free)
 
 ### lib_common_type
@@ -206,6 +210,34 @@ value.  Successful disentanglement returns ierr zero.
 
 ### w90_project_overlap
 
+Transform the overlaps to the gauge of the initial projections, for a set of
+bands that needs no disentanglement (`num_bands = num_wann`).  Arguments are
+the Wannier90 library object, integer Fortran unit numbers for standard error
+and output streams and an integer status value.
+
+On entry `m_matrix_local` holds the overlaps $M_0^{k,b}$ between the Bloch
+states and `u_matrix_opt` the projections $A_k$.  On return `u_matrix` holds the
+unitary $V_k$ closest to $A_k$ (Löwdin orthonormalisation), `m_matrix_local`
+holds $V_k^\dagger M_0^{k,b}V_{k+b}$ and `u_matrix_opt` is set to the identity.
+Only the k-points held by the calling rank need be set in `u_matrix_opt`;
+`u_matrix` is valid on all ranks on return.
+
+Because a unitary $A_k$ is returned unchanged, the routine also serves to put
+the library in a gauge of the caller's choosing: store $M_0$ in
+`m_matrix_local` and the gauge in `u_matrix_opt`, then call it.  Note that both
+arrays are overwritten, so the caller has to keep its own copy of $M_0$.
+
+If the bands were disentangled the routine does nothing: `w90_disentangle`
+has already transformed the overlaps.
+
+```fortran title="Fortran"
+  subroutine w90_project_overlap(common_data, istdout, istderr, ierr)
+
+    type(lib_common_type), intent(inout) :: common_data
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+```
+
 ### w90_wannierise
 
 Perform MLWF optimisation.  Arguments are the Wannier90 library object, integer
@@ -220,6 +252,140 @@ that the maximum number of iterations was reached without convergence
     type(lib_common_type), intent(inout) :: common_data
     integer, intent(in) :: istdout, istderr
     integer, intent(out) :: ierr
+```
+
+### Derivatives of the spread
+
+The routines of this section evaluate the spread functional $\Omega$ and its
+first and second derivatives with respect to the gauge, at the gauge the
+library is currently in.  They do not change the gauge.  A calling code can use
+them to monitor the spread, to drive a minimiser of its own, or to follow the
+maximally localised gauge when the overlaps change.
+
+They require that `m_matrix_local` holds the overlaps in the Wannier gauge,
+$M^{k,b}=V_k^\dagger M_0^{k,b}V_{k+b}$, which is the case after
+[w90_project_overlap](#w90_project_overlap), [w90_disentangle](#w90_disentangle)
+or [w90_wannierise](#w90_wannierise).  They are not available with `gamma_only`,
+`site_symmetry`, `guiding_centres`, `use_ss_functional` or selective
+localisation; an error is returned in those cases.
+
+A change of gauge is written $V_k\rightarrow V_k e^{\epsilon A_k}$, with one
+anti-Hermitian `num_wann` $\times$ `num_wann` matrix $A_k$ per k-point.  With
+$\phi_n^{k,b}=\mathrm{Im}\ln M_{nn}^{k,b}$, the centres
+$\bar{\mathbf r}_n=-\frac{1}{N_k}\sum_{k,b}w_b\,\mathbf b\,\phi_n^{k,b}$ and
+$q_n^{k,b}=\phi_n^{k,b}+\mathbf b\cdot\bar{\mathbf r}_n$, define
+
+$$
+c_n^{k,b}=-2\,\overline{M_{nn}^{k,b}}-\frac{2i\,q_n^{k,b}}{M_{nn}^{k,b}},
+\qquad C^{k,b}=\mathrm{diag}(c_n^{k,b}),
+\qquad G_k=2\sum_b w_b\,M^{k,b}C^{k,b}.
+$$
+
+The gradient is the anti-Hermitian part of $G_k$,
+$S_k=\tfrac12(G_k-G_k^\dagger)$, and $H_k=\tfrac12(G_k+G_k^\dagger)$ is its
+Hermitian part.  The Hessian-vector product is
+
+$$
+\mathcal K[A]_k=\mathrm{skew}\Big(2\sum_b w_b\big(M^{k,b}A_{k+b}C^{k,b}
++M^{k,b}\delta C^{k,b}\big)\Big)-\tfrac12\{A_k,H_k\},
+$$
+
+where $\delta C^{k,b}$ is the first-order change of $C^{k,b}$ under
+$\delta M^{k,b}=-A_kM^{k,b}+M^{k,b}A_{k+b}$.  $S$ and $\mathcal K$ are
+derivatives of $N_k\Omega$ in the inner product
+$\langle X,Y\rangle=\mathrm{Re}\sum_k\mathrm{Tr}(X_k^\dagger Y_k)$:
+
+$$
+\frac{d\Omega}{d\epsilon}=\frac{1}{N_k}\langle A,S\rangle,
+\qquad
+\frac{d^2\Omega}{d\epsilon^2}=\frac{1}{N_k}\langle A,\mathcal K[A]\rangle .
+$$
+
+In terms of the gradient $G^{(\mathbf k)}$ of Marzari and Vanderbilt (Ref.
+[@marzari-prb97], Eq. (52)), $S_k=-G^{(\mathbf k)}$: the steepest-descent
+direction is $-S_k$.
+
+Three properties are worth knowing when using these routines:
+
+- **Change of the gradient.**  To first order the gradient at the gauge
+  $Ve^{\epsilon A}$ is $S+\epsilon\,\delta S$ with
+  $\delta S_k=\mathcal K[A]_k-\tfrac12[A_k,S_k]$.  The commutator does not
+  contribute to the second derivative of $\Omega$, because
+  $\mathrm{Tr}(A^\dagger[A,S])=0$ for anti-Hermitian $A$, and it vanishes at a
+  stationary point.
+- **Symmetry.**  $\mathcal K$ is the Hessian of $N_k\Omega$ on the manifold of
+  gauges (the commutator above is the connection term), so it is self-adjoint,
+  $\langle A',\mathcal K[A]\rangle=\langle A,\mathcal K[A']\rangle$, at any
+  gauge.  It is positive semi-definite only at a minimum.
+- **Null space.**  The spread is invariant under a k-independent change of
+  phase of each Wannier function, $A_k=i\Theta$ with $\Theta$ real and
+  diagonal.  The gradient then transforms as
+  $S_k\rightarrow e^{-i\epsilon\Theta}S_ke^{i\epsilon\Theta}$, so that
+  $\delta S=i[S,\Theta]$ and $\mathcal K[i\Theta]_k=\tfrac i2[S_k,\Theta]$.
+  This vanishes at a stationary point: there, the `num_wann` uniform phases
+  span the null space of $\mathcal K$.  A linear solve with $\mathcal K$
+  therefore has to exclude them, by removing the mean diagonal phase
+  $\frac{1}{N_k}\sum_k\mathrm{Im}(A_k)_{nn}$ from its vectors.
+
+The matrices $A_k$, $S_k$, $H_k$ and $\mathcal K[A]_k$ are passed in arrays of
+dimension (`num_wann`, `num_wann`, number of k-points).  By default the last
+dimension runs over the k-points held by the calling MPI rank, in the same
+order as in `m_matrix_local`.  If the optional argument `global` is true the
+arrays hold all `num_kpts` k-points instead: input arrays are then read only at
+the k-points held by the calling rank, and output arrays are valid on every
+rank on return.
+
+### w90_spread_value
+
+Evaluate the spread and its components at the current gauge, without
+minimising it.  `omega_i`, `omega_d` and `omega_od` are the gauge-invariant,
+diagonal and off-diagonal parts and `omega_tot` is their sum.  The centres and
+spreads returned by [w90_get_centres](#w90_get_centres) and
+[w90_get_spreads](#w90_get_spreads) are updated.
+
+```fortran title="Fortran"
+  subroutine w90_spread_value(common_data, omega_i, omega_d, omega_od, &
+                              omega_tot, istdout, istderr, ierr)
+
+    type(lib_common_type), intent(inout) :: common_data
+    real(kind=dp), intent(out) :: omega_i, omega_d, omega_od, omega_tot
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+```
+
+### w90_spread_gradient
+
+Return the gradient $S_k$ of the spread at the current gauge and, if `h` is
+present, the Hermitian part $H_k$.
+
+```fortran title="Fortran"
+  subroutine w90_spread_gradient(common_data, s, istdout, istderr, ierr, h, &
+                                 global)
+
+    type(lib_common_type), intent(inout) :: common_data
+    complex(kind=dp), intent(out) :: s(:, :, :)
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    complex(kind=dp), intent(out), optional :: h(:, :, :)
+    logical, intent(in), optional :: global
+```
+
+### w90_spread_hessian_apply
+
+Return the Hessian-vector product $\mathcal K[A]_k$ at the current gauge for a
+set of anti-Hermitian matrices $A_k$.  Each call costs about one matrix
+product per k-point and neighbour, plus the replication of $A$ on all ranks.
+
+```fortran title="Fortran"
+  subroutine w90_spread_hessian_apply(common_data, a, ka, istdout, istderr, &
+                                      ierr, global)
+
+    type(lib_common_type), intent(inout) :: common_data
+    complex(kind=dp), intent(in) :: a(:, :, :)
+    complex(kind=dp), intent(out) :: ka(:, :, :)
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    logical, intent(in), optional :: global
 ```
 
 ### w90_set_option

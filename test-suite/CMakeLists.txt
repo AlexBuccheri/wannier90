@@ -162,3 +162,6 @@ if (WANNIER90_MPI)
 	Wannier90_add_test(library/fortran-test-proj
 			TEST_NAME library-mode-test-projections)
 endif ()
+# Derivatives of the spread functional; runs in serial and in MPI builds
+Wannier90_add_test(library/fortran-test-hessian
+		TEST_NAME library-mode-test-hessian)

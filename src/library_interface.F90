@@ -84,6 +84,8 @@ module w90_library
 
   private :: dp ! avoid polluting calling program's namespace (dp is defined in w90_constants)
   private :: prterr
+  ! helpers of the w90_spread_* routines
+  private :: spread_check_state, spread_local_k, spread_bad_shape, spread_to_local, spread_from_local
 
   ! datatype encapsulating types used by wannier90
   type lib_common_type
@@ -245,6 +247,12 @@ module w90_library
   !! set (pointer to)  u matrix (nw,nw)
   public :: w90_set_u_opt
   !! set (pointer to) optimised (disentangled) u matrix (nb,nb)
+  public :: w90_spread_gradient
+  !! gradient of the spread with respect to the gauge, at the current gauge
+  public :: w90_spread_hessian_apply
+  !! Hessian-vector product of the spread, at the current gauge
+  public :: w90_spread_value
+  !! spread and its components at the current gauge (no minimisation)
   public :: w90_transport
   !! perform transport functions
   public :: w90_wannierise
@@ -787,6 +795,355 @@ contains
       return
     end if
   end subroutine w90_wannierise
+
+  subroutine w90_spread_value(common_data, omega_i, omega_d, omega_od, omega_tot, istdout, istderr, ierr)
+    !! evaluate the spread functional at the current gauge, without minimising it
+    !!
+    !! m_matrix_local must hold the overlaps in the Wannier gauge, i.e. this is called after
+    !! w90_project_overlap or w90_wannierise. The centres and spreads returned by
+    !! w90_get_centres and w90_get_spreads are updated.
+
+    use w90_error_base, only: w90_error_type
+    use w90_wannierise_mod, only: wann_spread_eval
+
+    implicit none
+
+    ! arguments
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    real(kind=dp), intent(out) :: omega_i
+    !! gauge-invariant part of the spread
+    real(kind=dp), intent(out) :: omega_d
+    !! diagonal part
+    real(kind=dp), intent(out) :: omega_od
+    !! off-diagonal part
+    real(kind=dp), intent(out) :: omega_tot
+    !! total spread
+    type(lib_common_type), intent(inout) :: common_data
+
+    ! local variables
+    type(w90_error_type), allocatable :: error
+
+    ierr = 0
+    omega_i = 0.0_dp; omega_d = 0.0_dp; omega_od = 0.0_dp; omega_tot = 0.0_dp
+
+    call spread_check_state(common_data, 'w90_spread_value', error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call wann_spread_eval(common_data%m_matrix_local, common_data%kmesh_info, &
+                          common_data%wann_control, common_data%print_output, &
+                          common_data%num_wann, common_data%num_kpts, common_data%dist_kpoints, &
+                          omega_i, omega_d, omega_od, omega_tot, common_data%wannier_data%centres, &
+                          common_data%wannier_data%spreads, common_data%timer, error, &
+                          common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    common_data%omega%total = omega_tot
+    common_data%omega%invariant = omega_i
+    common_data%omega%tilde = omega_d + omega_od
+  end subroutine w90_spread_value
+
+  subroutine w90_spread_gradient(common_data, s, istdout, istderr, ierr, h, global)
+    !! gradient of the spread with respect to the gauge, at the current gauge
+    !!
+    !! For a step V_k -> V_k exp(eps A_k) with anti-Hermitian A_k the spread changes as
+    !! dOmega/deps = (1/num_kpts) sum_k Re Tr(A_k^dagger S_k).
+    !! S_k is the anti-Hermitian part of V_k^dagger Gamma_k and h, if requested, its Hermitian part.
+    !!
+    !! m_matrix_local must hold the overlaps in the Wannier gauge.
+
+    use w90_comms, only: comms_sync_error
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_input
+    use w90_wannierise_hessian, only: wann_hess_type, wann_hess_setup
+
+    implicit none
+
+    ! arguments
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    complex(kind=dp), intent(out) :: s(:, :, :)
+    !! gradient S_k; (num_wann, num_wann, number of k-points on this rank), ordered as
+    !! m_matrix_local, or (num_wann, num_wann, num_kpts) if global is true
+    complex(kind=dp), intent(out), optional :: h(:, :, :)
+    !! Hermitian part H_k, same layout as s
+    logical, intent(in), optional :: global
+    !! if true the arrays hold all k-points and are valid on every rank on return (default false)
+    type(lib_common_type), intent(inout) :: common_data
+
+    ! local variables
+    type(w90_error_type), allocatable :: error
+    type(wann_hess_type) :: hess
+    integer, allocatable :: global_k(:)
+    integer :: nk3
+    logical :: lglobal, lbad
+
+    ierr = 0
+
+    call spread_check_state(common_data, 'w90_spread_gradient', error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    lglobal = .false.
+    if (present(global)) lglobal = global
+    call spread_local_k(common_data, global_k)
+    nk3 = size(global_k)
+    if (lglobal) nk3 = common_data%num_kpts
+
+    ! the expected shape depends on the rank, so the error state has to be synchronised
+    lbad = spread_bad_shape(s, common_data%num_wann, nk3)
+    if (present(h)) lbad = lbad .or. spread_bad_shape(h, common_data%num_wann, nk3)
+    if (lbad) then
+      call set_error_input(error, 'Error: array argument of w90_spread_gradient() has the wrong shape', &
+                           common_data%comm)
+    else
+      call comms_sync_error(common_data%comm, error, 0)
+    end if
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call wann_hess_setup(hess, common_data%m_matrix_local, common_data%kmesh_info, &
+                         common_data%num_wann, common_data%num_kpts, common_data%dist_kpoints, &
+                         error, common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_from_local(common_data, hess%s, s, global_k, lglobal, error)
+    if (.not. allocated(error) .and. present(h)) then
+      call spread_from_local(common_data, hess%h, h, global_k, lglobal, error)
+    end if
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+  end subroutine w90_spread_gradient
+
+  subroutine w90_spread_hessian_apply(common_data, a, ka, istdout, istderr, ierr, global)
+    !! Hessian-vector product K[A] of the spread, at the current gauge
+    !!
+    !! K is the second derivative of num_kpts*Omega with respect to the gauge: for a step
+    !! V_k -> V_k exp(eps A_k), d^2 Omega/d eps^2 = (1/num_kpts) sum_k Re Tr(A_k^dagger K[A]_k).
+    !! K is self-adjoint, and the gradient changes as dS = K[A] - [A,S]/2 to first order.
+    !!
+    !! m_matrix_local must hold the overlaps in the Wannier gauge.
+
+    use w90_comms, only: comms_sync_error
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_input, set_error_alloc
+    use w90_wannierise_hessian, only: wann_hess_type, wann_hess_setup, wann_hess_apply
+
+    implicit none
+
+    ! arguments
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    complex(kind=dp), intent(in) :: a(:, :, :)
+    !! anti-Hermitian steps A_k; (num_wann, num_wann, number of k-points on this rank), ordered
+    !! as m_matrix_local, or (num_wann, num_wann, num_kpts) if global is true. In the latter
+    !! case only the k-points held by the calling rank are read.
+    complex(kind=dp), intent(out) :: ka(:, :, :)
+    !! K[A]_k, same layout as a
+    logical, intent(in), optional :: global
+    !! if true the arrays hold all k-points and ka is valid on every rank on return (default false)
+    type(lib_common_type), intent(inout) :: common_data
+
+    ! local variables
+    type(w90_error_type), allocatable :: error
+    type(wann_hess_type) :: hess
+    complex(kind=dp), allocatable :: a_loc(:, :, :), ka_loc(:, :, :)
+    integer, allocatable :: global_k(:)
+    integer :: nk3, istat
+    logical :: lglobal, lbad
+
+    ierr = 0
+
+    call spread_check_state(common_data, 'w90_spread_hessian_apply', error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    lglobal = .false.
+    if (present(global)) lglobal = global
+    call spread_local_k(common_data, global_k)
+    nk3 = size(global_k)
+    if (lglobal) nk3 = common_data%num_kpts
+
+    allocate (a_loc(common_data%num_wann, common_data%num_wann, size(global_k)), &
+              ka_loc(common_data%num_wann, common_data%num_wann, size(global_k)), stat=istat)
+
+    ! the expected shape depends on the rank, so the error state has to be synchronised
+    lbad = spread_bad_shape(a, common_data%num_wann, nk3) .or. spread_bad_shape(ka, common_data%num_wann, nk3)
+    if (lbad) then
+      call set_error_input(error, 'Error: array argument of w90_spread_hessian_apply() has the wrong shape', &
+                           common_data%comm)
+    else if (istat /= 0) then
+      call set_error_alloc(error, 'Error allocating workspace in w90_spread_hessian_apply()', common_data%comm)
+    else
+      call comms_sync_error(common_data%comm, error, 0)
+    end if
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_to_local(a, a_loc, global_k, lglobal)
+
+    call wann_hess_setup(hess, common_data%m_matrix_local, common_data%kmesh_info, &
+                         common_data%num_wann, common_data%num_kpts, common_data%dist_kpoints, &
+                         error, common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call wann_hess_apply(hess, common_data%m_matrix_local, common_data%kmesh_info, a_loc, ka_loc, &
+                         error, common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_from_local(common_data, ka_loc, ka, global_k, lglobal, error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+  end subroutine w90_spread_hessian_apply
+
+  subroutine spread_check_state(common_data, caller, error)
+    !! checks shared by the w90_spread_* routines; the outcome is the same on all ranks
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_fatal, set_error_input
+
+    implicit none
+
+    type(lib_common_type), intent(in) :: common_data
+    character(len=*), intent(in) :: caller
+    type(w90_error_type), allocatable, intent(out) :: error
+
+    if (.not. associated(common_data%m_matrix_local)) then
+      call set_error_fatal(error, 'Error: m_matrix_local not set for call to '//caller//'()', common_data%comm)
+    else if (.not. common_data%setup_complete) then
+      call set_error_fatal(error, 'Error: kmesh is not set up for call to '//caller//'()', common_data%comm)
+    else if (.not. allocated(common_data%dist_kpoints)) then
+      call set_error_fatal(error, 'Error: k-point distribution not set for call to '//caller//'()', &
+                           common_data%comm)
+    else if (.not. allocated(common_data%wannier_data%centres)) then
+      call set_error_fatal(error, 'Error: library not set up for call to '//caller//'()', common_data%comm)
+    else if (common_data%gamma_only) then
+      call set_error_input(error, 'Error: '//caller//'() is not available with gamma_only', common_data%comm)
+    else if (common_data%lsitesymmetry) then
+      call set_error_input(error, 'Error: '//caller//'() is not available with site_symmetry', common_data%comm)
+    else if (common_data%wann_control%constrain%selective_loc) then
+      call set_error_input(error, 'Error: '//caller//'() is not available with selective localisation', &
+                           common_data%comm)
+    else if (common_data%wann_control%use_ss_functional) then
+      call set_error_input(error, 'Error: '//caller//'() is not available with use_ss_functional', &
+                           common_data%comm)
+    else if (common_data%wann_control%guiding_centres%enable) then
+      call set_error_input(error, 'Error: '//caller//'() is not available with guiding_centres', &
+                           common_data%comm)
+    end if
+  end subroutine spread_check_state
+
+  subroutine spread_local_k(common_data, global_k)
+    !! global indices of the k-points held by this rank, in the order of m_matrix_local
+    use w90_comms, only: mpirank
+
+    implicit none
+
+    type(lib_common_type), intent(in) :: common_data
+    integer, allocatable, intent(out) :: global_k(:)
+    integer :: ik, ikl, rank
+
+    rank = mpirank(common_data%comm)
+    allocate (global_k(count(common_data%dist_kpoints == rank)))
+    ikl = 0
+    do ik = 1, common_data%num_kpts
+      if (common_data%dist_kpoints(ik) == rank) then
+        ikl = ikl + 1
+        global_k(ikl) = ik
+      end if
+    end do
+  end subroutine spread_local_k
+
+  logical function spread_bad_shape(array, num_wann, nk3)
+    !! whether a gauge-matrix argument has an unexpected shape
+    implicit none
+
+    complex(kind=dp), intent(in) :: array(:, :, :)
+    integer, intent(in) :: num_wann, nk3
+
+    spread_bad_shape = (size(array, 1) /= num_wann .or. size(array, 2) /= num_wann .or. size(array, 3) /= nk3)
+  end function spread_bad_shape
+
+  subroutine spread_to_local(array, array_loc, global_k, lglobal)
+    !! copy a gauge-matrix argument into the k-distributed form used internally
+    implicit none
+
+    complex(kind=dp), intent(in) :: array(:, :, :)
+    complex(kind=dp), intent(out) :: array_loc(:, :, :)
+    integer, intent(in) :: global_k(:)
+    logical, intent(in) :: lglobal
+    integer :: ikl
+
+    if (lglobal) then
+      do ikl = 1, size(global_k)
+        array_loc(:, :, ikl) = array(:, :, global_k(ikl))
+      end do
+    else
+      array_loc = array
+    end if
+  end subroutine spread_to_local
+
+  subroutine spread_from_local(common_data, array_loc, array, global_k, lglobal, error)
+    !! return a k-distributed result in the layout the caller asked for
+    use w90_comms, only: comms_allreduce
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_alloc
+
+    implicit none
+
+    type(lib_common_type), intent(in) :: common_data
+    complex(kind=dp), intent(in) :: array_loc(:, :, :)
+    complex(kind=dp), intent(out) :: array(:, :, :)
+    integer, intent(in) :: global_k(:)
+    logical, intent(in) :: lglobal
+    type(w90_error_type), allocatable, intent(out) :: error
+
+    complex(kind=dp), allocatable :: buffer(:, :, :) ! contiguous, whatever the caller passed
+    integer :: ikl, istat
+
+    if (lglobal) then
+      allocate (buffer(size(array, 1), size(array, 2), size(array, 3)), stat=istat)
+      if (istat /= 0) then
+        call set_error_alloc(error, 'Error allocating buffer in spread_from_local', common_data%comm)
+        return
+      end if
+      buffer = 0.0_dp
+      do ikl = 1, size(global_k)
+        buffer(:, :, global_k(ikl)) = array_loc(:, :, ikl)
+      end do
+      call comms_allreduce(buffer(1, 1, 1), size(buffer), 'SUM', error, common_data%comm)
+      if (allocated(error)) return
+      array = buffer
+    else
+      array = array_loc
+    end if
+  end subroutine spread_from_local
 
   subroutine w90_plot(common_data, istdout, istderr, ierr)
     !! performs a variety of plotting functions

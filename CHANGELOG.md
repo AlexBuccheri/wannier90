@@ -1,5 +1,11 @@
 # CHANGELOG of Wannier90
 
+## Unreleased
+
+### New features
+
+- Library: the spread functional and its first and second derivatives with respect to the gauge can be evaluated at the current gauge with `w90_spread_value`, `w90_spread_gradient` and `w90_spread_hessian_apply` (a matrix-free Hessian-vector product)
+
 ## v4.0.4 (24 November 2026)
 
 ### Various improvements and bugfixes

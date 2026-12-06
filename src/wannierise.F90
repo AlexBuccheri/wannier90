@@ -44,6 +44,7 @@ module w90_wannierise_mod
 
   public :: wann_main
   public :: wann_main_gamma
+  public :: wann_spread_eval
 
   type localisation_vars_type
     !! Contributions to the spread
@@ -1680,6 +1681,100 @@ contains
     end subroutine internal_new_u_and_m
 
   end subroutine wann_main
+
+  !================================================!
+  subroutine wann_spread_eval(m_matrix_loc, kmesh_info, wann_control, print_output, num_wann, &
+                              num_kpts, dist_k, omega_i, omega_d, omega_od, omega_tot, centres, &
+                              spreads, timer, error, comm)
+    !================================================!
+    !
+    !! Evaluate the spread and its components for the overlaps m_matrix_loc,
+    !! without changing the gauge.
+    !!
+    !! This is the evaluation done by wann_main on entry, for the principal
+    !! branch of Im ln M_nn (no guiding centres). Selective localisation and
+    !! the Stengel-Spaldin functional are not supported here; the caller is
+    !! expected to have excluded them.
+    !
+    !================================================!
+
+    use w90_constants, only: cmplx_1
+    use w90_comms, only: mpirank
+    use w90_types, only: kmesh_info_type, print_output_type, timer_list_type
+    use w90_wannier90_types, only: wann_control_type
+
+    implicit none
+
+    ! arguments
+    type(kmesh_info_type), intent(in) :: kmesh_info
+    type(wann_control_type), intent(in) :: wann_control
+    type(print_output_type), intent(in) :: print_output
+    type(timer_list_type), intent(inout) :: timer
+    type(w90_comm_type), intent(in) :: comm
+    type(w90_error_type), allocatable, intent(out) :: error
+
+    integer, intent(in) :: num_wann, num_kpts
+    integer, intent(in) :: dist_k(:)
+
+    complex(kind=dp), intent(in) :: m_matrix_loc(:, :, :, :)
+
+    real(kind=dp), intent(out) :: omega_i, omega_d, omega_od, omega_tot
+    real(kind=dp), intent(out) :: centres(:, :)
+    !! Wannier centres, (3, num_wann)
+    real(kind=dp), intent(out) :: spreads(:)
+    !! spread of each Wannier function, (num_wann)
+
+    ! local variables
+    type(localisation_vars_type) :: wann_spread
+    complex(kind=dp), allocatable :: csheet(:, :, :)
+    real(kind=dp), allocatable :: sheet(:, :, :), ln_tmp_loc(:, :, :), rave(:, :), r2ave(:), rave2(:)
+    integer, allocatable :: global_k(:)
+    integer :: i, ierr, loop_kpt, my_node_id, nkrank
+    logical :: first_pass
+
+    my_node_id = mpirank(comm)
+    nkrank = count(dist_k == my_node_id)
+
+    allocate (global_k(nkrank), csheet(num_wann, kmesh_info%nntot, num_kpts), &
+              sheet(num_wann, kmesh_info%nntot, num_kpts), &
+              ln_tmp_loc(num_wann, kmesh_info%nntot, nkrank), rave(3, num_wann), r2ave(num_wann), &
+              rave2(num_wann), stat=ierr)
+    if (ierr /= 0) then
+      call set_error_alloc(error, 'Error allocating workspace in wann_spread_eval', comm)
+      return
+    end if
+
+    loop_kpt = 1
+    do i = 1, num_kpts
+      if (dist_k(i) == my_node_id) then
+        global_k(loop_kpt) = i
+        loop_kpt = loop_kpt + 1
+      end if
+    end do
+
+    csheet = cmplx_1
+    sheet = 0.0_dp
+    first_pass = .true. ! so that the invariant part is computed too
+
+    call wann_omega(csheet, sheet, rave, r2ave, rave2, wann_spread, num_wann, kmesh_info, &
+                    num_kpts, print_output, .false., wann_control%constrain, 0.0_dp, ln_tmp_loc, &
+                    m_matrix_loc, 0.0_dp, first_pass, timer, nkrank, global_k, error, comm)
+    if (allocated(error)) return
+
+    omega_i = wann_spread%om_i
+    omega_d = wann_spread%om_d
+    omega_od = wann_spread%om_od
+    omega_tot = wann_spread%om_tot
+    centres(1:3, 1:num_wann) = rave
+    spreads(1:num_wann) = r2ave - rave2
+
+    deallocate (global_k, csheet, sheet, ln_tmp_loc, rave, r2ave, rave2, stat=ierr)
+    if (ierr /= 0) then
+      call set_error_dealloc(error, 'Error deallocating workspace in wann_spread_eval', comm)
+      return
+    end if
+
+  end subroutine wann_spread_eval
 
   !================================================!
 

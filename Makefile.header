@@ -57,5 +57,6 @@ DYNLIBRARY = lib$(DYNLIBBASE).so.4
 LIBMODS = $(addprefix w90_,$(addsuffix .mod, \
 	comms constants disentangle_mod error error_base hamiltonian io kmesh \
 	library library_extra overlap plot_mod readwrite sitesym transport_mod \
-	types utility wannier90_readwrite wannier90_types wannierise_mod ws_distance \
+	types utility wannier90_readwrite wannier90_types wannierise_hessian wannierise_mod \
+	ws_distance \
 	library_c))
