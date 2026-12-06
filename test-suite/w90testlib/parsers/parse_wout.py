@@ -102,6 +102,22 @@ def parse(fname):
             continue
 
         ###############################################################
+        # Newton steps of the minimiser (use_newton). The run announces them in
+        # its header; the steps themselves are reported only if iprint > 2.
+        # Only whether each kind of iteration occurs is recorded: how often it
+        # does depends on rounding once the minimisation has converged.
+        if "Newton steps from the Hessian" in l:
+            retdict["newton_step_taken"] = [0]
+            retdict["newton_hessian_not_positive"] = [0]
+            continue
+        if "LINE --> Newton: taking a Newton step" in l:
+            retdict["newton_step_taken"] = [1]
+            continue
+        if "LINE --> Newton: Hessian not positive" in l:
+            retdict["newton_hessian_not_positive"] = [1]
+            continue
+
+        ###############################################################
         # Final state spreads and centres: get all lines after
         # 'Final state' that contain the spreads
         if "Final State" in l:

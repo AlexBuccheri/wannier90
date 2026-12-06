@@ -86,7 +86,7 @@ use by standalone executable.
                           w90_set_u_opt, w90_set_m_local, w90_set_u_matrix, &
                           w90_input_reader, w90_transport, w90_is_mpi_build, &
                           w90_spread_value, w90_spread_gradient, &
-                          w90_spread_hessian_apply
+                          w90_spread_hessian_apply, w90_spread_hessian_solve
 ```
 
 The library exposes a number of functions via a Fortran module that should be
@@ -383,6 +383,76 @@ product per k-point and neighbour, plus the replication of $A$ on all ranks.
     type(lib_common_type), intent(inout) :: common_data
     complex(kind=dp), intent(in) :: a(:, :, :)
     complex(kind=dp), intent(out) :: ka(:, :, :)
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    logical, intent(in), optional :: global
+```
+
+### w90_spread_hessian_solve
+
+Solve $\mathcal K[X]=R$ at the current gauge for a set of anti-Hermitian
+matrices $R_k$, by conjugate gradients starting from $X=0$.  The uniform phases
+that $\mathcal K$ does not determine (see [above](#derivatives-of-the-spread))
+are removed from $R$, and $X$ has none.
+
+The iteration stops when the norm of the residual has dropped to `tol` times
+that of $R$, or after `max_iter` iterations; each iteration costs one
+Hessian-vector product.  `niter` is the number of iterations made and `resid`
+the norm of the last residual relative to that of $R$.  The outcome is returned
+in `info`:
+
+| `info` | Meaning |
+|:------:|:--------|
+| 0 | converged to `tol` |
+| 1 | `max_iter` reached; `x` is the last iterate |
+| 2 | a direction of non-positive curvature was met; `x` is the last iterate |
+
+None of these is an error: `ierr` is zero in all three cases.  $\mathcal K$ is
+positive only in a neighbourhood of a minimum of the spread, so `info = 2` is to
+be expected far from one.  The iterate returned is then what conjugate gradients
+had built before meeting that direction, which is zero if it was the first.
+
+With $R=-S$ the solution is the Newton step, and the iteration
+$V_k\rightarrow V_ke^{X_k}$ converges quadratically to the minimum of the spread
+from a gauge close enough to it.  This is what `wannier90.x` does when
+[`use_newton`](parameters.md#logical-use_newton) is set, with a line search and
+a fallback on conjugate-gradient steps where $\mathcal K$ is not positive.  A
+calling code can do the same with the routines of this section:
+
+```fortran title="Fortran"
+    do
+      ! gradient at the current gauge
+      call w90_spread_gradient(w90main, s, stdout, stderr, ierr, global=.true.)
+      if (sqrt(sum(abs(s)**2)) < threshold) exit
+
+      ! Newton step: K[x] = -s
+      rhs = -s
+      call w90_spread_hessian_solve(w90main, rhs, x, 1.0e-6_dp, 100, niter, &
+                                    resid, info, stdout, stderr, ierr, &
+                                    global=.true.)
+      if (info == 2) exit ! not close enough to a minimum for Newton steps
+
+      ! new gauge v_k = u_k exp(x_k), built by the caller from the current
+      ! u_matrix; hand it over in u_opt together with the original overlaps
+      u_opt = v
+      m_matrix_local = m0_local
+      call w90_project_overlap(w90main, stdout, stderr, ierr)
+    end do
+```
+
+```fortran title="Fortran"
+  subroutine w90_spread_hessian_solve(common_data, rhs, x, tol, max_iter, &
+                                      niter, resid, info, istdout, istderr, &
+                                      ierr, global)
+
+    type(lib_common_type), intent(inout) :: common_data
+    complex(kind=dp), intent(in) :: rhs(:, :, :)
+    complex(kind=dp), intent(out) :: x(:, :, :)
+    real(kind=dp), intent(in) :: tol
+    integer, intent(in) :: max_iter
+    integer, intent(out) :: niter
+    real(kind=dp), intent(out) :: resid
+    integer, intent(out) :: info
     integer, intent(in) :: istdout, istderr
     integer, intent(out) :: ierr
     logical, intent(in), optional :: global

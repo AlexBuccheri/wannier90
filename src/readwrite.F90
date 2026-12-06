@@ -1421,6 +1421,7 @@ contains
                                        'guiding_centres', 'higher_order_n', 'higher_order_nearest_shells', 'hr_cutoff', 'hr_plot', &
                                                'iprint', 'kmesh_spacing', 'kmesh_tol', 'length_unit', 'num_bands', 'num_cg_steps', &
                                                   'num_dump_cycles', 'num_elec_per_state', 'num_guide_cycles', 'num_iter', &
+                                                  'newton_cg_max_iter', 'newton_cg_tol', 'use_newton', &
                                            'num_no_guide_iter', 'num_print_cycles', 'num_shells', 'num_valence_bands', 'num_wann', &
                                                  'use_ss_functional', 'one_dim_axis', 'optimisation', 'postproc_setup', 'precond', &
                                               'restart', 'search_shells', 'search_supcell_size', 'site_symmetry', 'skip_b1_tests', &

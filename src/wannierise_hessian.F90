@@ -72,6 +72,7 @@ module w90_wannierise_hessian
   public :: wann_hess_apply
   public :: wann_hess_inner
   public :: wann_hess_project_phase
+  public :: wann_hess_solve
 
   type wann_hess_type
     !! Linearisation of the spread functional at the current overlaps
@@ -295,6 +296,118 @@ contains
     end if
 
   end subroutine wann_hess_apply
+
+  !================================================!
+  subroutine wann_hess_solve(hess, m_matrix_loc, kmesh_info, rhs_loc, x_loc, tol, max_iter, niter, &
+                             resid, info, error, comm)
+    !================================================!
+    !
+    !! Solve K[X] = RHS by conjugate gradients, starting from X = 0.
+    !!
+    !! The k-independent diagonal phase, which K does not determine, is
+    !! projected out of the right-hand side and of every product: the system
+    !! solved is P K P X = P RHS and the solution has no such component.
+    !!
+    !! The iteration stops when the residual has dropped by the factor tol,
+    !! after max_iter products, or when a search direction of non-positive
+    !! curvature is met (K is positive only close to a minimum of the spread).
+    !! In the last two cases X is the last iterate.
+    !
+    !================================================!
+
+    implicit none
+
+    ! arguments
+    type(wann_hess_type), intent(in) :: hess
+    type(kmesh_info_type), intent(in) :: kmesh_info
+    type(w90_comm_type), intent(in) :: comm
+    type(w90_error_type), allocatable, intent(out) :: error
+
+    complex(kind=dp), intent(in) :: m_matrix_loc(:, :, :, :)
+    !! the overlaps hess was set up with
+    complex(kind=dp), intent(in) :: rhs_loc(:, :, :)
+    !! right-hand side, anti-Hermitian, (num_wann, num_wann, nkrank)
+    complex(kind=dp), intent(out) :: x_loc(:, :, :)
+    !! solution, (num_wann, num_wann, nkrank)
+    real(kind=dp), intent(in) :: tol
+    !! requested reduction of the residual norm
+    integer, intent(in) :: max_iter
+    !! maximum number of Hessian-vector products
+    integer, intent(out) :: niter
+    !! number of Hessian-vector products made
+    real(kind=dp), intent(out) :: resid
+    !! norm of the residual relative to that of the right-hand side
+    integer, intent(out) :: info
+    !! 0: converged, 1: max_iter reached, 2: non-positive curvature
+
+    ! local variables
+    complex(kind=dp), allocatable :: r(:, :, :), p(:, :, :), kp(:, :, :)
+    real(kind=dp) :: rr, rr_new, rhs_norm, pkp, alpha
+    integer :: ierr, iter, num_wann, nkrank
+
+    num_wann = hess%num_wann
+    nkrank = hess%nkrank
+    niter = 0
+    resid = 0.0_dp
+    info = 0
+
+    allocate (r(num_wann, num_wann, nkrank), p(num_wann, num_wann, nkrank), &
+              kp(num_wann, num_wann, nkrank), stat=ierr)
+    if (ierr /= 0) then
+      call set_error_alloc(error, 'Error allocating workspace in wann_hess_solve', comm)
+      return
+    end if
+
+    x_loc = cmplx_0
+    r = rhs_loc(1:num_wann, 1:num_wann, 1:nkrank)
+    call wann_hess_project_phase(r, hess%num_kpts, error, comm)
+    if (allocated(error)) return
+    call wann_hess_inner(r, r, rr, error, comm)
+    if (allocated(error)) return
+
+    rhs_norm = sqrt(rr)
+    if (rhs_norm <= tiny(1.0_dp)) return ! nothing to solve for
+
+    p = r
+    info = 1
+    do iter = 1, max_iter
+      call wann_hess_apply(hess, m_matrix_loc, kmesh_info, p, kp, error, comm)
+      if (allocated(error)) return
+      call wann_hess_project_phase(kp, hess%num_kpts, error, comm)
+      if (allocated(error)) return
+      call wann_hess_inner(p, kp, pkp, error, comm)
+      if (allocated(error)) return
+      niter = iter
+
+      if (pkp <= 0.0_dp) then
+        info = 2
+        exit
+      end if
+
+      alpha = rr/pkp
+      x_loc(1:num_wann, 1:num_wann, 1:nkrank) = x_loc(1:num_wann, 1:num_wann, 1:nkrank) + alpha*p
+      r = r - alpha*kp
+      call wann_hess_inner(r, r, rr_new, error, comm)
+      if (allocated(error)) return
+
+      if (sqrt(rr_new) <= tol*rhs_norm) then
+        rr = rr_new
+        info = 0
+        exit
+      end if
+
+      p = r + (rr_new/rr)*p
+      rr = rr_new
+    end do
+    resid = sqrt(rr)/rhs_norm
+
+    deallocate (r, p, kp, stat=ierr)
+    if (ierr /= 0) then
+      call set_error_alloc(error, 'Error deallocating workspace in wann_hess_solve', comm)
+      return
+    end if
+
+  end subroutine wann_hess_solve
 
   !================================================!
   subroutine hess_response(hess, m_matrix_loc, kmesh_info, dmd, ds_loc, error, comm, a_glob, x_loc)

@@ -770,6 +770,31 @@ contains
                                    l_value=wann_control%precond)
     if (allocated(error)) return
 
+    call w90_readwrite_get_keyword(settings, 'use_newton', found, error, comm, &
+                                   l_value=wann_control%use_newton)
+    if (allocated(error)) return
+
+    call w90_readwrite_get_keyword(settings, 'newton_cg_tol', found, error, comm, &
+                                   r_value=wann_control%newton_cg_tol)
+    if (allocated(error)) return
+    if (wann_control%newton_cg_tol <= 0.0_dp .or. wann_control%newton_cg_tol >= 1.0_dp) then
+      call set_error_input(error, 'Error: newton_cg_tol must be between 0 and 1', comm)
+      return
+    end if
+
+    call w90_readwrite_get_keyword(settings, 'newton_cg_max_iter', found, error, comm, &
+                                   i_value=wann_control%newton_cg_max_iter)
+    if (allocated(error)) return
+    if (wann_control%newton_cg_max_iter < 1) then
+      call set_error_input(error, 'Error: newton_cg_max_iter must be positive', comm)
+      return
+    end if
+
+    if (wann_control%use_newton .and. wann_control%lfixstep) then
+      call set_error_input(error, 'Error: use_newton needs a line search, it cannot be used with fixed_step', comm)
+      return
+    end if
+
     wann_control%constrain%slwf_num = num_wann
     call w90_readwrite_get_keyword(settings, 'slwf_num', found, error, comm, &
                                    i_value=wann_control%constrain%slwf_num)
@@ -2091,6 +2116,14 @@ contains
       else
         write (stdout, '(1x,a46,10x,f8.3,13x,a1)') '|  Trial step length for line search         :', &
           wann_control%trial_step, '|'
+      end if
+      if (wann_control%use_newton) then
+        write (stdout, '(1x,a46,10x,L8,13x,a1)') '|  Newton steps from the Hessian             :', &
+          wann_control%use_newton, '|'
+        write (stdout, '(1x,a46,8x,E10.3,13x,a1)') '|  CG tolerance for the Newton step          :', &
+          wann_control%newton_cg_tol, '|'
+        write (stdout, '(1x,a46,10x,I8,13x,a1)') '|  Maximum CG iterations per Newton step     :', &
+          wann_control%newton_cg_max_iter, '|'
       end if
       write (stdout, '(1x,a46,8x,E10.3,13x,a1)') '|  Convergence tolerence                     :', &
         wann_control%conv_tol, '|'

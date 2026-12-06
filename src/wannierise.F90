@@ -80,6 +80,8 @@ contains
     use w90_sitesym, only: sitesym_symmetrize_gradient
     use w90_comms, only: mpisize, mpirank, comms_allreduce, w90_comm_type
     use w90_hamiltonian, only: hamiltonian_setup
+    use w90_wannierise_hessian, only: wann_hess_type, wann_hess_setup, wann_hess_solve, &
+                                      wann_hess_inner
 
     implicit none
 
@@ -179,10 +181,14 @@ contains
     integer :: nkrank
     logical :: lconverged, lrandom, lfirst
     logical :: lprint, ldump, lquad
+    logical :: newton_iter
+    !! whether the search direction of this iteration is a Newton step
     real(kind=dp) :: doda0
     real(kind=dp) :: falphamin, alphamin
     real(kind=dp) :: gcfac, gcnorm1, gcnorm0
     real(kind=dp) :: save_spread
+    real(kind=dp) :: step_trial
+    !! length of the trial step of the line search
 
     ! pllel setup
     logical :: on_root = .false.
@@ -194,6 +200,13 @@ contains
 
     if (print_output%timing_level > 0 .and. print_output%iprint > 0) then
       call io_stopwatch_start('wann: main', timer)
+    end if
+
+    if (wann_control%use_newton .and. (lsitesymmetry .or. wann_control%constrain%selective_loc &
+                                       .or. wann_control%use_ss_functional)) then
+      call set_error_input(error, 'Error: use_newton is not available with site_symmetry, '// &
+                           'selective localisation or use_ss_functional', comm)
+      return
     end if
 
     first_pass = .true.
@@ -582,17 +595,32 @@ contains
       if (lprint .and. print_output%iprint > 2) &
         write (stdout, *) ' LINE --> Iteration                     :', iter
 
-      ! calculate search direction (cdq)
-      if (wann_control%precond) then
-        call precond_search_direction(cdodq, cdodq_r, cdodq_precond, cdodq_precond_loc, k_to_r, &
-                                      wann_spread, num_wann, num_kpts, kpt_latt, real_lattice, &
-                                      nrpts, irvec, ndegen, optimisation, timer)
+      ! calculate search direction (cdq): a Newton step where there is one ...
+      newton_iter = .false.
+      step_trial = wann_control%trial_step
+      if (wann_control%use_newton .and. .not. lrandom) then
+        call internal_newton_direction(newton_iter, lprint, ncg, gcfac, gcnorm0, gcnorm1, doda0, &
+                                       wann_control, num_wann, num_kpts, kmesh_info, csheet, &
+                                       sheet, m_matrix_loc, cdq_loc, cdodq_loc, stdout, timer, &
+                                       error, comm)
+        if (allocated(error)) return
+        ! the Newton step is the step of length one along the Newton direction
+        if (newton_iter) step_trial = 1.0_dp
       end if
-      call internal_search_direction(cdodq_precond_loc, cdqkeep_loc, iter, lprint, lrandom, &
-                                     noise_count, ncg, gcfac, gcnorm0, gcnorm1, doda0, &
-                                     wann_control, num_wann, kmesh_info%wbtot, cdq_loc, cdodq_loc, &
-                                     stdout, timer, error, comm)
-      if (allocated(error)) return
+
+      ! ... otherwise (preconditioned) conjugate gradients
+      if (.not. newton_iter) then
+        if (wann_control%precond) then
+          call precond_search_direction(cdodq, cdodq_r, cdodq_precond, cdodq_precond_loc, k_to_r, &
+                                        wann_spread, num_wann, num_kpts, kpt_latt, real_lattice, &
+                                        nrpts, irvec, ndegen, optimisation, timer)
+        end if
+        call internal_search_direction(cdodq_precond_loc, cdqkeep_loc, iter, lprint, lrandom, &
+                                       noise_count, ncg, gcfac, gcnorm0, gcnorm1, doda0, &
+                                       wann_control, num_wann, kmesh_info%wbtot, cdq_loc, &
+                                       cdodq_loc, stdout, timer, error, comm)
+        if (allocated(error)) return
+      end if
 
       if (lsitesymmetry) then
         ! symmetrize_graident requires all k (IBZ and related FBZ points for each op)
@@ -622,7 +650,7 @@ contains
       else
 
         ! take trial step
-        cdq_loc(:, :, :) = cdqkeep_loc(:, :, :)*(wann_control%trial_step/(4.0_dp*kmesh_info%wbtot))
+        cdq_loc(:, :, :) = cdqkeep_loc(:, :, :)*(step_trial/(4.0_dp*kmesh_info%wbtot))
 
         ! store original U and M before rotating
         u0_loc = u_matrix_loc
@@ -651,7 +679,15 @@ contains
 
         ! Calculate optimal step (alphamin)
         call internal_optimal_step(wann_spread, trial_spread, doda0, alphamin, falphamin, lquad, &
-                                   lprint, wann_control%trial_step, stdout, timer)
+                                   lprint, step_trial, stdout, timer)
+
+        ! A Newton step that lowers the spread is taken as it is: the minimum of the parabola is
+        ! then within a factor of two of it. Otherwise the step is shortened to that minimum.
+        if (newton_iter .and. trial_spread%om_tot < wann_spread%om_tot) then
+          lquad = .false.
+          alphamin = step_trial
+          falphamin = trial_spread%om_tot
+        end if
       end if
 
       ! print line search information
@@ -666,7 +702,7 @@ contains
         write (stdout, *) ' LINE --> ||SD gradient||^2             :', &
           gcnorm1*print_output%lenconfac**2
         if (.not. wann_control%lfixstep) then
-          write (stdout, *) ' LINE --> Trial step length             :', wann_control%trial_step
+          write (stdout, *) ' LINE --> Trial step length             :', step_trial
           if (lquad) then
             write (stdout, *) ' LINE --> Optimal parabolic step length :', alphamin
             write (stdout, *) ' LINE --> Spread at predicted minimum   :', &
@@ -1452,6 +1488,139 @@ contains
       lrandom = .false.
       return
     end subroutine internal_search_direction
+
+    !================================================!
+    subroutine internal_newton_direction(newton_iter, lprint, ncg, gcfac, gcnorm0, gcnorm1, doda0, &
+                                         wann_control, num_wann, num_kpts, kmesh_info, csheet, &
+                                         sheet, m_matrix_loc, cdq_loc, cdodq_loc, stdout, timer, &
+                                         error, comm)
+      !================================================!
+      !
+      !! Calculate the Newton search direction A, the solution of
+      !!
+      !!     K[A] = -S
+      !!
+      !! where S is the gradient and K the Hessian of the spread, by conjugate
+      !! gradients. The step of length one along the direction returned is A.
+      !!
+      !! Away from a minimum K need not be positive, and A is then not a
+      !! direction to trust. The conjugate-gradient solve notices, as it stops
+      !! at the first direction of non-positive curvature. In that case, and
+      !! if the gradient vanishes, newton_iter is false on return and the
+      !! caller falls back on its own search direction.
+      !
+      !================================================!
+      use w90_io, only: io_stopwatch_start, io_stopwatch_stop
+      use w90_comms, only: w90_comm_type
+      use w90_wannier90_types, only: wann_control_type
+      use w90_types, only: kmesh_info_type, timer_list_type
+
+      implicit none
+
+      ! arguments
+      type(wann_control_type), intent(in) :: wann_control
+      type(kmesh_info_type), intent(in) :: kmesh_info
+      type(timer_list_type), intent(inout) :: timer
+      type(w90_error_type), allocatable, intent(out) :: error
+      type(w90_comm_type), intent(in) :: comm
+
+      integer, intent(in) :: num_wann, num_kpts
+      integer, intent(inout) :: ncg
+      integer, intent(in) :: stdout
+
+      complex(kind=dp), intent(in) :: csheet(:, :, :)
+      real(kind=dp), intent(in) :: sheet(:, :, :)
+      complex(kind=dp), intent(in) :: m_matrix_loc(:, :, :, :)
+      complex(kind=dp), intent(in) :: cdodq_loc(:, :, :)
+      complex(kind=dp), intent(inout) :: cdq_loc(:, :, :)
+
+      real(kind=dp), intent(inout) :: gcfac, gcnorm0, gcnorm1, doda0
+
+      logical, intent(in) :: lprint
+      logical, intent(out) :: newton_iter
+
+      ! local variables
+      real(kind=dp), parameter :: gnorm_floor = 1.0e-12_dp
+      !! below this gradient the spread is at a minimum to rounding error
+      type(wann_hess_type) :: hess
+      complex(kind=dp), allocatable :: rhs(:, :, :), a(:, :, :)
+      real(kind=dp) :: gnorm2, slope, resid
+      integer :: niter, info, ierr
+      character(len=32) :: reason
+
+      newton_iter = .false.
+      reason = 'gradient is zero'
+
+      if (print_output%timing_level > 1 .and. print_output%iprint > 0) then
+        call io_stopwatch_start('wann: main: newton_direction', timer)
+      end if
+
+      ! Tr[gradient . gradient]; the gradient of the minimiser is cdodq = -S/num_kpts
+      call wann_hess_inner(cdodq_loc, cdodq_loc, gnorm2, error, comm)
+      if (allocated(error)) return
+
+      if (sqrt(gnorm2) > gnorm_floor) then
+        call wann_hess_setup(hess, m_matrix_loc, kmesh_info, num_wann, num_kpts, dist_k, error, &
+                             comm, csheet, sheet)
+        if (allocated(error)) return
+
+        allocate (rhs(num_wann, num_wann, nkrank), a(num_wann, num_wann, nkrank), stat=ierr)
+        if (ierr /= 0) then
+          call set_error_alloc(error, 'Error allocating workspace in internal_newton_direction', comm)
+          return
+        end if
+
+        rhs = -hess%s
+        call wann_hess_solve(hess, m_matrix_loc, kmesh_info, rhs, a, wann_control%newton_cg_tol, &
+                             wann_control%newton_cg_max_iter, niter, resid, info, error, comm)
+        if (allocated(error)) return
+
+        ! slope of the spread along A
+        call wann_hess_inner(hess%s, a, slope, error, comm)
+        if (allocated(error)) return
+        slope = slope/real(num_kpts, dp)
+
+        if (lprint .and. print_output%iprint > 2) then
+          write (stdout, *) ' LINE --> Newton: CG iterations          :', niter
+          write (stdout, *) ' LINE --> Newton: CG residual            :', resid
+          if (info == 1) write (stdout, *) ' LINE --> Newton: CG stopped at newton_cg_max_iter'
+        end if
+
+        if (info == 2) then
+          reason = 'Hessian not positive'
+        else if (slope >= 0.0_dp) then
+          reason = 'direction is uphill'
+        else
+          newton_iter = .true.
+          cdq_loc(:, :, :) = a(:, :, :)*(4.0_dp*kmesh_info%wbtot)
+          doda0 = slope
+          gcnorm1 = gnorm2
+          ! the next conjugate-gradient step, if there is one, starts afresh
+          gcnorm0 = 0.0_dp
+          gcfac = 0.0_dp
+          ncg = 0
+        end if
+
+        deallocate (rhs, a, stat=ierr)
+        if (ierr /= 0) then
+          call set_error_dealloc(error, 'Error deallocating workspace in internal_newton_direction', comm)
+          return
+        end if
+      end if
+
+      if (lprint .and. print_output%iprint > 2) then
+        if (newton_iter) then
+          write (stdout, *) ' LINE --> Newton: taking a Newton step'
+        else
+          write (stdout, *) ' LINE --> Newton: '//trim(reason)//', no Newton step'
+        end if
+      end if
+
+      if (print_output%timing_level > 1 .and. print_output%iprint > 0) then
+        call io_stopwatch_stop('wann: main: newton_direction', timer)
+      end if
+
+    end subroutine internal_newton_direction
 
     !================================================!
     subroutine internal_optimal_step(wann_spread, trial_spread, doda0, alphamin, falphamin, lquad, &

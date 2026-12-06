@@ -1,0 +1,12 @@
+# testw90_newton_2
+
+description: |
+  Gallium Arsenide, valence bands, minimised with Newton steps (use_newton) from a
+  starting gauge far from the minimum. Same inputs as testw90_precond_1. The Hessian of
+  the spread is not positive at first, so the first iterations are preconditioned
+  conjugate-gradient steps; once it is positive the minimiser switches to Newton steps.
+  Both kinds of iteration must occur.
+profile: wannier90_wout
+runs:
+  - input: gaas1.win
+    output: gaas1.wout

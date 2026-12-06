@@ -811,6 +811,57 @@ algorithm to save memory.
 
 The default value is `false`.
 
+### `logical :: use_newton`
+
+Whether or not to minimise the spread with Newton steps. At each
+iteration the Newton step $A$ is found from the gradient $S$ and the
+Hessian $\mathcal{K}$ of the spread, by solving
+
+$$
+\mathcal{K}[A] = -S
+$$
+
+with conjugate gradients. The Hessian is never built: only its action
+on a trial step is needed, which costs about as much as a gradient. The
+step is taken as it is if it lowers the spread, and is otherwise
+shortened by the parabolic line search.
+
+Close to a minimum the Hessian is positive and the convergence is
+quadratic: a few iterations reach a gradient that the
+conjugate-gradient minimisation would need many more for. Far from a
+minimum the Hessian is in general not positive. The solve notices this
+at little cost, and the iteration is then an ordinary (if `precond` is
+set, preconditioned) conjugate-gradient step, so that the minimisation
+proceeds as it would without `use_newton` until the Hessian is
+positive.
+
+If `iprint`$\:>2$ each iteration reports whether it took a Newton step,
+and the number of iterations and the residual of the solve.
+
+`use_newton` cannot be used with `gamma_only`, `site_symmetry`,
+`fixed_step`, `slwf_num` smaller than `num_wann` (selective
+localisation) or `use_ss_functional`.
+
+The default value is `false`.
+
+### `real(kind=dp) :: newton_cg_tol`
+
+The conjugate-gradient solve for a Newton step stops when the norm of
+the residual $\mathcal{K}[A]+S$ is `newton_cg_tol` times the norm of the
+gradient $S$. A smaller value gives a more accurate Newton step, and
+fewer iterations of the minimisation, at the cost of more work per
+iteration. Only used if `use_newton` is `true`.
+
+The default value is 1.0E-3
+
+### `integer :: newton_cg_max_iter`
+
+The maximum number of iterations of the conjugate-gradient solve for a
+Newton step. If it is reached the step found so far is used. Only used
+if `use_newton` is `true`.
+
+The default value is 100
+
 ### `real(kind=dp) :: conv_noise_amp`
 
 If `conv_noise_amp`$\:>0$, once convergence (as defined above) is

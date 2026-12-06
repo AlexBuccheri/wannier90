@@ -135,7 +135,7 @@ disentangle.o: disentangle.F90 constants.o io.o types.o sitesym.o comms.o wannie
 wannierise_hessian.o: wannierise_hessian.F90 constants.o utility.o types.o comms.o error.o
 	 $(COMPILER) $(POSTOPTS) $(FCOPTS) -c $<
 
-wannierise.o: wannierise.F90 hamiltonian.o constants.o io.o utility.o types.o sitesym.o comms.o wannier90_types.o wannier90_readwrite.o error.o
+wannierise.o: wannierise.F90 hamiltonian.o constants.o io.o utility.o types.o sitesym.o comms.o wannier90_types.o wannier90_readwrite.o error.o wannierise_hessian.o
 	 $(COMPILER) $(POSTOPTS) $(FCOPTS) -c $<
 
 plot.o: plot.F90 constants.o io.o utility.o types.o hamiltonian.o ws_distance.o wannier90_types.o comms.o

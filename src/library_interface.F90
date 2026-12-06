@@ -250,6 +250,7 @@ module w90_library
   public :: w90_spread_gradient
   !! gradient of the spread with respect to the gauge, at the current gauge
   public :: w90_spread_hessian_apply
+  public :: w90_spread_hessian_solve
   !! Hessian-vector product of the spread, at the current gauge
   public :: w90_spread_value
   !! spread and its components at the current gauge (no minimisation)
@@ -735,7 +736,7 @@ contains
 
     use w90_comms, only: mpirank, comms_sync_error
     use w90_error_base, only: w90_error_type
-    use w90_error, only: set_error_fatal
+    use w90_error, only: set_error_fatal, set_error_input
     use w90_wannierise_mod, only: wann_main, wann_main_gamma
 
     implicit none
@@ -754,6 +755,8 @@ contains
       call set_error_fatal(error, 'Error: m_matrix_local not set for call to w90_wannierise()', common_data%comm)
     else if (.not. associated(common_data%u_matrix)) then
       call set_error_fatal(error, 'Error: u_matrix not set for w90_wannierise()', common_data%comm)
+    else if (common_data%wann_control%use_newton .and. common_data%gamma_only) then
+      call set_error_input(error, 'Error: use_newton is not available with gamma_only', common_data%comm)
     end if
     if (allocated(error)) then
       call prterr(error, ierr, istdout, istderr, common_data%comm)
@@ -1022,6 +1025,121 @@ contains
       return
     end if
   end subroutine w90_spread_hessian_apply
+
+  subroutine w90_spread_hessian_solve(common_data, rhs, x, tol, max_iter, niter, resid, info, &
+                                      istdout, istderr, ierr, global)
+    !! Solve K[X] = RHS at the current gauge, with K the Hessian of the spread, by conjugate
+    !! gradients starting from X = 0.
+    !!
+    !! K does not determine the k-independent diagonal phase (it is its null space at a
+    !! stationary point), so that component is removed from the right-hand side and X has none.
+    !!
+    !! K is positive only near a minimum of the spread. If a direction of non-positive
+    !! curvature is met the iteration stops and info = 2; this is not an error (ierr = 0) and X
+    !! is the last iterate. With RHS = -S, from w90_spread_gradient, X is the Newton step.
+    !!
+    !! m_matrix_local must hold the overlaps in the Wannier gauge.
+
+    use w90_comms, only: comms_sync_error
+    use w90_error_base, only: w90_error_type
+    use w90_error, only: set_error_input, set_error_alloc
+    use w90_wannierise_hessian, only: wann_hess_type, wann_hess_setup, wann_hess_solve
+
+    implicit none
+
+    ! arguments
+    integer, intent(in) :: istdout, istderr
+    integer, intent(out) :: ierr
+    complex(kind=dp), intent(in) :: rhs(:, :, :)
+    !! anti-Hermitian right-hand side; (num_wann, num_wann, number of k-points on this rank),
+    !! ordered as m_matrix_local, or (num_wann, num_wann, num_kpts) if global is true. In the
+    !! latter case only the k-points held by the calling rank are read.
+    complex(kind=dp), intent(out) :: x(:, :, :)
+    !! the solution X_k, same layout as rhs
+    real(kind=dp), intent(in) :: tol
+    !! the iteration stops when the norm of the residual is tol times that of the right-hand side
+    integer, intent(in) :: max_iter
+    !! maximum number of iterations (Hessian-vector products)
+    integer, intent(out) :: niter
+    !! number of iterations made
+    real(kind=dp), intent(out) :: resid
+    !! norm of the final residual, relative to that of the right-hand side
+    integer, intent(out) :: info
+    !! 0: converged, 1: max_iter reached, 2: stopped at a direction of non-positive curvature
+    logical, intent(in), optional :: global
+    !! if true the arrays hold all k-points and x is valid on every rank on return (default false)
+    type(lib_common_type), intent(inout) :: common_data
+
+    ! local variables
+    type(w90_error_type), allocatable :: error
+    type(wann_hess_type) :: hess
+    complex(kind=dp), allocatable :: rhs_loc(:, :, :), x_loc(:, :, :)
+    integer, allocatable :: global_k(:)
+    integer :: nk3, istat
+    logical :: lglobal, lbad
+
+    ierr = 0
+    niter = 0
+    resid = 0.0_dp
+    info = 0
+
+    call spread_check_state(common_data, 'w90_spread_hessian_solve', error)
+    if (.not. allocated(error) .and. (tol <= 0.0_dp .or. max_iter < 1)) then
+      call set_error_input(error, 'Error: w90_spread_hessian_solve() needs tol > 0 and max_iter > 0', &
+                           common_data%comm)
+    end if
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    lglobal = .false.
+    if (present(global)) lglobal = global
+    call spread_local_k(common_data, global_k)
+    nk3 = size(global_k)
+    if (lglobal) nk3 = common_data%num_kpts
+
+    allocate (rhs_loc(common_data%num_wann, common_data%num_wann, size(global_k)), &
+              x_loc(common_data%num_wann, common_data%num_wann, size(global_k)), stat=istat)
+
+    ! the expected shape depends on the rank, so the error state has to be synchronised
+    lbad = spread_bad_shape(rhs, common_data%num_wann, nk3) .or. spread_bad_shape(x, common_data%num_wann, nk3)
+    if (lbad) then
+      call set_error_input(error, 'Error: array argument of w90_spread_hessian_solve() has the wrong shape', &
+                           common_data%comm)
+    else if (istat /= 0) then
+      call set_error_alloc(error, 'Error allocating workspace in w90_spread_hessian_solve()', common_data%comm)
+    else
+      call comms_sync_error(common_data%comm, error, 0)
+    end if
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_to_local(rhs, rhs_loc, global_k, lglobal)
+
+    call wann_hess_setup(hess, common_data%m_matrix_local, common_data%kmesh_info, &
+                         common_data%num_wann, common_data%num_kpts, common_data%dist_kpoints, &
+                         error, common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call wann_hess_solve(hess, common_data%m_matrix_local, common_data%kmesh_info, rhs_loc, x_loc, &
+                         tol, max_iter, niter, resid, info, error, common_data%comm)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+
+    call spread_from_local(common_data, x_loc, x, global_k, lglobal, error)
+    if (allocated(error)) then
+      call prterr(error, ierr, istdout, istderr, common_data%comm)
+      return
+    end if
+  end subroutine w90_spread_hessian_solve
 
   subroutine spread_check_state(common_data, caller, error)
     !! checks shared by the w90_spread_* routines; the outcome is the same on all ranks

@@ -6,6 +6,10 @@
 
 - Library: the spread functional and its first and second derivatives with respect to the gauge can be evaluated at the current gauge with `w90_spread_value`, `w90_spread_gradient` and `w90_spread_hessian_apply` (a matrix-free Hessian-vector product)
 
+- New keyword `use_newton`: the spread is minimised with Newton steps, obtained from the Hessian-vector product by an inner conjugate-gradient solve (controlled by `newton_cg_tol` and `newton_cg_max_iter`), wherever the Hessian is positive; elsewhere the minimiser falls back on its (preconditioned) conjugate-gradient step. Convergence is quadratic close to the minimum
+
+- Library: `w90_spread_hessian_solve` solves a linear system with the Hessian of the spread at the current gauge, e.g. for the Newton step
+
 ## v4.0.4 (24 November 2026)
 
 ### Various improvements and bugfixes

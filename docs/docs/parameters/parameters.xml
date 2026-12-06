@@ -578,6 +578,36 @@
     <required>False</required>
   </parameter>
   <parameter tool="w90">
+    <name>use_newton</name>
+    <type>L</type>
+    <description>Take Newton steps, from the Hessian of the spread, where they lower the spread</description>
+    <groups>
+      <group>wannierise</group>
+    </groups>
+    <default>False</default>
+    <required>False</required>
+  </parameter>
+  <parameter tool="w90">
+    <name>newton_cg_tol</name>
+    <type>R</type>
+    <description>Tolerance of the conjugate-gradient solve for a Newton step</description>
+    <groups>
+      <group>wannierise</group>
+    </groups>
+    <default>1.0E-3</default>
+    <required>False</required>
+  </parameter>
+  <parameter tool="w90">
+    <name>newton_cg_max_iter</name>
+    <type>I</type>
+    <description>Maximum number of iterations of the conjugate-gradient solve for a Newton step</description>
+    <groups>
+      <group>wannierise</group>
+    </groups>
+    <default>100</default>
+    <required>False</required>
+  </parameter>
+  <parameter tool="w90">
     <name>conv_noise_amp</name>
     <type>R</type>
     <description>The amplitude of random noise applied towards end of minimisation procedure</description>

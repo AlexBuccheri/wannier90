@@ -1,6 +1,6 @@
 program hessian_test
   !! Checks of the derivatives of the spread functional exposed by the library:
-  !! w90_spread_value, w90_spread_gradient and w90_spread_hessian_apply.
+  !! w90_spread_value, w90_spread_gradient, w90_spread_hessian_apply and w90_spread_hessian_solve.
   !!
   !! Usage: hessian <seedname> [displacement], with <seedname>.win, .mmn and .amn in the working
   !! directory. The checks are made at the gauge given by the projections, or, if a displacement t
@@ -18,6 +18,12 @@ program hessian_test
   !!  5. K[i Theta] = (i/2)[S,Theta] for a k-independent real diagonal Theta
   !!  6. k-distributed and global array layouts agree
   !!  7. a wrongly shaped array is reported as an error on all ranks
+  !!  8. the Newton iteration V -> V exp(X), K[X] = -S, converges to the minimum of the spread
+  !!  9. at the minimum, the solution of K[X] = K[A] is A
+  !! 10. a k-independent diagonal phase in the right-hand side does not change the solution
+  !! 11. k-distributed and global array layouts agree for the solve
+  !! 12. reaching max_iter is reported in info and is not an error; tol <= 0 is an error
+  !! 13. far from the minimum the solve reports that the Hessian is not positive (info = 2)
 
 #ifdef W90_MPI
   use mpi
@@ -35,6 +41,11 @@ program hessian_test
   real(kind=dp), parameter :: eps1 = 1.0e-4_dp, eps2 = 1.0e-3_dp
   ! the finite differences are meaningless if a phase Im ln M_nn crosses the branch cut
   real(kind=dp), parameter :: branch_margin = 0.2_dp
+  ! Newton iteration: gradient to reach, iterations allowed
+  real(kind=dp), parameter :: newton_tol = 1.0e-9_dp
+  integer, parameter :: newton_max_iter = 8
+  ! the minimum of the spread of the test system (Ang^2), as found by wannier90.x in testw90_example01
+  real(kind=dp), parameter :: omega_min = 4.4668810092_dp
 
   type(lib_common_type), target :: w90
   character(len=:), allocatable :: seedname
@@ -45,10 +56,13 @@ program hessian_test
   complex(kind=dp), allocatable :: s0(:, :, :), h0(:, :, :), sp(:, :, :), sm(:, :, :)
   complex(kind=dp), allocatable :: ka1(:, :, :), ka2(:, :, :), kath(:, :, :), ref(:, :, :)
   complex(kind=dp), allocatable :: x_loc(:, :, :), y_loc(:, :, :), z_loc(:, :, :), bad(:, :, :)
+  complex(kind=dp), allocatable :: x1(:, :, :), x2(:, :, :), rhs3(:, :, :)
   real(kind=dp), allocatable :: theta(:)
   integer, allocatable :: dist_k(:), global_k(:)
   real(kind=dp) :: om_i, om_d, om_od, om0, omp, omm, lhs, rhs, err, displacement
   integer :: nw, nb, nk, nn, nkl, nproc, rank, ierr, stdout, stderr, nfail, ik, ikl, n, i
+  integer :: niter, info, iter
+  real(kind=dp) :: resid, gnorm
 
   call get_command_argument(1, arg)
   if (len_trim(arg) == 0) then
@@ -108,6 +122,7 @@ program hessian_test
   allocate (s0(nw, nw, nk), h0(nw, nw, nk), sp(nw, nw, nk), sm(nw, nw, nk))
   allocate (ka1(nw, nw, nk), ka2(nw, nw, nk), kath(nw, nw, nk), ref(nw, nw, nk))
   allocate (x_loc(nw, nw, nkl), y_loc(nw, nw, nkl), z_loc(nw, nw, nkl), bad(nw, nw, nk + 1))
+  allocate (x1(nw, nw, nk), x2(nw, nw, nk), rhs3(nw, nw, nk))
   call w90_set_m_local(w90, m)
   call w90_set_u_matrix(w90, u)
   call w90_set_u_opt(w90, uopt)
@@ -215,6 +230,72 @@ program hessian_test
   rhs = inner(a1, ka1)/real(nk, dp)
   call report('4 d2Omega/deps2 = <A,K[A]>/Nk', lhs, rhs, 2.0e-5_dp)
 
+  ! 8. Newton iteration through the library, from the reference gauge: K[X] = -S, V -> V exp(X).
+  !    No line search is needed this close to the minimum, and the convergence is quadratic.
+  call set_gauge(0.0_dp, a1)
+  info = 0
+  do iter = 1, newton_max_iter
+    call w90_spread_gradient(w90, s0, stdout, stderr, ierr, global=.true.); call check(ierr, 'gradient, Newton')
+    gnorm = sqrt(inner(s0, s0))
+    if (rank == 0) write (*, '(a,i2,a,es10.3)') '  Newton iteration ', iter, ': |S| = ', gnorm
+    if (gnorm < newton_tol) exit
+    rhs3 = -s0
+    call w90_spread_hessian_solve(w90, rhs3, x1, 1.0e-8_dp, 200, niter, resid, info, stdout, stderr, ierr, &
+                                  global=.true.)
+    call check(ierr, 'solve, Newton')
+    if (info /= 0) exit
+    v = u
+    call set_gauge(1.0_dp, x1)
+  end do
+  call w90_spread_value(w90, om_i, om_d, om_od, omp, stdout, stderr, ierr); call check(ierr, 'w90_spread_value, minimum')
+  call report('8 Newton: every solve converged', real(info, dp), 0.0_dp, 0.5_dp, absolute=.true.)
+  call report('8 Newton: gradient at the last iterate', gnorm, 0.0_dp, newton_tol, absolute=.true.)
+  call report('8 Newton: spread at the minimum', omp, omega_min, 1.0e-9_dp, absolute=.true.)
+  v = u
+
+  ! 9. at the minimum the solve inverts the Hessian: K[X] = K[A1] gives X = A1, which has no uniform phase
+  call w90_spread_hessian_apply(w90, a1, ka1, stdout, stderr, ierr, global=.true.); call check(ierr, 'apply, minimum')
+  call w90_spread_hessian_solve(w90, ka1, x1, 1.0e-10_dp, 500, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call check(ierr, 'solve, minimum')
+  call report('9 solve: converged', real(info, dp), 0.0_dp, 0.5_dp, absolute=.true.)
+  call report_array('9 solve: K[X] = K[A] gives X = A', x1, a1, 1.0e-7_dp)
+
+  ! 10. a uniform phase in the right-hand side is not seen
+  rhs3 = ka1 + ath
+  call w90_spread_hessian_solve(w90, rhs3, x2, 1.0e-10_dp, 500, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call check(ierr, 'solve, uniform phase')
+  call report_array('10 solve: uniform phase of the RHS ignored', x2, x1, 1.0e-10_dp)
+
+  ! 11. k-distributed layout
+  do ikl = 1, nkl
+    z_loc(:, :, ikl) = ka1(:, :, global_k(ikl))
+  end do
+  call w90_spread_hessian_solve(w90, z_loc, x_loc, 1.0e-10_dp, 500, niter, resid, info, stdout, stderr, ierr)
+  call check(ierr, 'solve, local layout')
+  err = 0.0_dp
+  do ikl = 1, nkl
+    err = max(err, maxval(abs(x_loc(:, :, ikl) - x1(:, :, global_k(ikl)))))
+  end do
+  call report('11 solve: local and global layouts agree', err, 0.0_dp, 1.0e-12_dp, absolute=.true.)
+
+  ! 12. running out of iterations is reported in info, it is not an error
+  call w90_spread_hessian_solve(w90, ka1, x2, 1.0e-10_dp, 1, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call report('12 solve: max_iter gives info = 1, ierr = 0', real(10*abs(ierr) + info, dp), 1.0_dp, 0.5_dp, absolute=.true.)
+  ! and a meaningless tolerance is
+  call w90_spread_hessian_solve(w90, ka1, x2, 0.0_dp, 10, niter, resid, info, stdout, stdout, ierr, global=.true.)
+  call report('12 solve: tol = 0 gives an error', real(min(abs(ierr), 1), dp), 1.0_dp, 0.5_dp, absolute=.true.)
+
+  ! 13. far from the minimum the Hessian is not positive: the solve says so, without an error,
+  !     and what it returns is still a descent direction
+  call make_step(4.2_dp, a2)
+  call set_gauge(1.0_dp, a2, any_branch=.true.)
+  call w90_spread_gradient(w90, s0, stdout, stderr, ierr, global=.true.); call check(ierr, 'gradient, far')
+  rhs3 = -s0
+  call w90_spread_hessian_solve(w90, rhs3, x1, 1.0e-8_dp, 200, niter, resid, info, stdout, stderr, ierr, global=.true.)
+  call report('13 solve: far gauge gives info = 2, ierr = 0', real(10*abs(ierr) + info, dp), 2.0_dp, 0.5_dp, &
+              absolute=.true.)
+  call report('13 solve: far gauge, <S,X> <= 0', max(inner(s0, x1), 0.0_dp), 0.0_dp, 0.0_dp, absolute=.true.)
+
   if (rank == 0) then
     if (nfail == 0) then
       write (*, '(a)') 'All checks passed'
@@ -317,10 +398,12 @@ contains
     end do
   end subroutine make_step
 
-  subroutine set_gauge(eps, a)
+  subroutine set_gauge(eps, a, any_branch)
     !! put the library in the gauge V_k exp(eps a_k): M = V^dagger M0 V
     real(kind=dp), intent(in) :: eps
     complex(kind=dp), intent(in) :: a(:, :, :)
+    logical, intent(in), optional :: any_branch
+    !! if present the phases of the overlaps are not checked against the branch cut
     complex(kind=dp) :: e(nw, nw), term(nw, nw)
     integer :: i, k, p
 
@@ -331,7 +414,7 @@ contains
         e(i, i) = 1.0_dp
       end do
       term = e
-      do p = 1, 20
+      do p = 1, 60
         term = matmul(term, eps*a(:, :, k))/real(p, dp)
         e = e + term
       end do
@@ -339,7 +422,7 @@ contains
     end do
     m = m0
     call w90_project_overlap(w90, stdout, stderr, ierr); call check(ierr, 'w90_project_overlap in set_gauge')
-    call check_branch('shifted gauge')
+    if (.not. present(any_branch)) call check_branch('shifted gauge')
   end subroutine set_gauge
 
   subroutine check_branch(what)
